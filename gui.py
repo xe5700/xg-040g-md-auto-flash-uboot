@@ -2728,6 +2728,37 @@ def self_test():
             problems.append(f"flash.py 加载失败: {type(e).__name__}: {e}")
             print(f"  [✗] flash.py — {type(e).__name__}: {e}")
 
+    # 4a-pre. 机型子类模块（machine_*.py）。flash.py 的 get_machine() 用
+    # _load_sibling() 从**磁盘**加载它们（和 ttl_rescue.py 同理：PYZ 里的模块
+    # 磁盘上没有 .py，find_resource 找不到）。漏打不会在导入期报错，而是在用户
+    # 真的点「刷机」时才炸 —— 所以在这里前置判死，别等上线才发现。
+    for _mf in ("machine_base.py", "machine_bel.py",
+                "machine_fh.py", "machine_sg350h.py"):
+        _mp = find_resource(_mf)
+        if not _mp:
+            problems.append(f"找不到 {_mf} —— 该机型的刷机功能不可用"
+                            f"（build_exe.spec 的 datas 里必须带上它）")
+            print(f"  [✗] {_mf} 未找到 —— 对应机型的刷机不可用")
+            continue
+        try:
+            import importlib.util
+            _spec = importlib.util.spec_from_file_location(
+                _mf[:-3] + "_selftest", _mp)
+            _mod = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_mod)
+            _classes = [v for v in vars(_mod).values()
+                        if isinstance(v, type) and getattr(v, "KEY", None)]
+            if not _classes and _mf != "machine_base.py":
+                raise RuntimeError("文件里没有带 KEY 的机型类")
+            if not _classes:
+                print(f"  [✓] {_mf} 加载成功（抽象基类）")
+                continue
+            print(f"  [✓] {_mf} 加载成功（机型类 "
+                  f"{' / '.join(c.__name__ for c in _classes)}）")
+        except Exception as e:  # noqa: BLE001
+            problems.append(f"{_mf} 加载失败: {type(e).__name__}: {e}")
+            print(f"  [✗] {_mf} — {type(e).__name__}: {e}")
+
     # 4a. TTL / XMODEM 救砖模块。救砖 tab 用 spec_from_file_location 从**磁盘**
     # 加载它（不是 import），所以它属于「数据文件」，必须写进 build_exe.spec 的
     # datas；只写 hiddenimports 是不够的（那样磁盘上根本没有这个 .py）。

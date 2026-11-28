@@ -576,523 +576,30 @@ def is_port_open(host, port, timeout=3):
     except OSError:
         return False
 
-def web_base():
-    """管理网页的根地址（端口随机型变，烽火是 8080）。"""
-    return NET.web_base()
 
 
-def _web_get(op, url, timeout=10):
-    with op.open(url, timeout=timeout) as r:
-        return r.status, r.read().decode("utf-8", errors="ignore")
-
-def _web_post(op, url, body=b"data", timeout=10, headers=None):
-    """POST 一个 CGI 接口（设备端 cgi 都是这种简单调用）"""
-    hdrs = {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "X-Requested-With": "XMLHttpRequest"}
-    if headers:
-        hdrs.update(headers)
-    req = urllib_request.Request(url, data=body, headers=hdrs)
-    try:
-        with op.open(req, timeout=timeout) as r:
-            return r.status, r.read().decode("utf-8", errors="ignore").strip()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", errors="ignore").strip()
-
-def _web_login():
-    """尝试超级账号网页登录，返回 (status, body, opener)；status==299 为成功"""
-    base = web_base()
-    cj = http.cookiejar.CookieJar()
-    op = urllib_request.build_opener(urllib_request.HTTPCookieProcessor(cj))
-    _web_get(op, base + "/")  # 先 GET 首页拿到初始 cookie
-    data = urllib_parse.urlencode(
-        {"newMethodLogin": "1", "name": WEB.username, "pswd": WEB.password},
-        quote_via=urllib_parse.quote).encode()
-    req = urllib_request.Request(
-        base + "/login.cgi", data=data,
-        headers={"Content-Type": "application/x-www-form-urlencoded",
-                 "X-Requested-With": "XMLHttpRequest"})
-    with op.open(req, timeout=10) as resp:
-        body = resp.read().decode("utf-8", errors="ignore")
-        return resp.status, body, op
-
-def _telnet_state(op):
-    """读取网页上的 Telnet 开关状态（页面 JS: telnet_config.TelnetEnable）"""
-    _, page = _web_get(op, web_base() + "/system.cgi?telnet")
-    m = re.search(r"(?<!Factory)TelnetEnable\s*:\s*(\d+)", page)
-    return m.group(1) if m else None
-
-def _csrf_token(op, page_url):
-    """从页面里抓本次会话的 csrf_token。
-
-    设备端每个 POST 都必须带 csrf_token（页面 ajaxSend 自动追加）。
-    实测不带 token 的 POST 会返回 302 且**作废当前会话**，所以抓不到就绝不能硬发。
-    """
-    try:
-        st, page = _web_get(op, page_url)
-    except Exception:
-        return None
-    if st != 200:
-        return None
-    m = re.search(r"csrf_token=([A-Za-z0-9]+)", page)
-    return m.group(1) if m else None
 
 
-def reboot_router(op=None):
-    """通过管理页接口重启光猫。
-
-    ⚠️ 端点必须是 POST /system.cgi?reboot（body 为 data），对应管理页
-    「设备重启」按钮：/webs/html_cm/management/reboot.html 里
-        url: self.location.pathname + "?reboot", data: 'data'
-
-    曾经误用 /devicemanagement.cgi?reboot —— 那个 cgi 其实是**恢复配置**页，
-    只处理 ?restore 与 ?restore_factory（后者=恢复出厂，会清掉超级密码和
-    所有配置！）。写错一个参数名就可能变成抹机，所以这里显式注释警示，
-    并且只允许调用 ?reboot 这一个 query。
-
-    重启会清掉服务端所有网页会话，也是解开 telnet 认证锁定（300s）的办法。
-    重启耗时通常 1~3 分钟，期间设备不可达。
-    """
-    base = web_base()
-    own = op is None
-    if own:
-        try:
-            status, body, op = _web_login()
-        except Exception as e:
-            print(f"[!] 重启前登录失败: {e!r}")
-            return False
-        if status != 299:
-            print("[!] 重启前无法登录网页（会话可能被占用）。")
-            print("    可先用 telnet 以 root 执行 `rm -f /tmp/cgi_session` 释放槽位。")
-            return False
-
-    token = _csrf_token(op, base + "/system.cgi?reboot")
-    if not token:
-        print("[!] 拿不到 csrf_token，拒绝发送重启请求（裸 POST 会作废会话）。")
-        if own:
-            _web_logout(op, quiet=True)
-        return False
-
-    try:
-        st, res = _web_post(
-            op, base + "/system.cgi?reboot",
-            body=f"data&csrf_token={token}".encode(),
-            headers={"Referer": base + "/system.cgi?reboot"})
-        print(f"[*] 已调用重启接口 POST /system.cgi?reboot（HTTP {st}: {res!r}）")
-    except Exception as e:
-        print(f"[!] 重启接口调用失败: {e!r}")
-        return False
-    if own:
-        try:
-            _web_get(op, base + "/login.cgi?out")
-        except Exception:
-            pass
-
-    return _wait_after_reboot()
 
 
-def _wait_after_reboot():
-    """等设备重启完成（先等端口断开，再等它回来）。返回是否成功恢复。
-
-    为什么必须先等断开：有些机型收到重启请求后不会立刻断网（要过几秒才真正
-    开始重启），如果直接等「端口可连」就会在设备还没重启时就立刻判定成功，
-    后面的操作全部落空。先确认它掉线，才能证明重启真的执行了。
-    """
-    port = int(NET.web_port or 80)
-    print("[*] 等待光猫重启（通常 1~3 分钟）...")
-    time.sleep(5)
-    gone = False
-    for _ in range(30):
-        if not is_port_open(NET.router_ip, port, timeout=2):
-            gone = True
-            break
-        time.sleep(2)
-    if gone:
-        print("[*] 设备已断开，等待重新启动 ...")
-    else:
-        print("[!] 未观察到端口断开，重启可能未真正执行（请核对 uptime）。")
-
-    for i in range(90):
-        time.sleep(5)
-        if is_port_open(NET.router_ip, port, timeout=2):
-            time.sleep(8)  # 让 web 服务彻底就绪
-            print(f"[✓] 光猫已恢复响应（约 {(i + 1) * 5 + 13} 秒）")
-            return True
-    print("[!] 等待超时，请确认光猫已上电联网。")
-    return False
 
 
-def model_reboot():
-    """按机型重启光猫（用于清掉 telnet 认证锁定）。
-
-    两条路径：
-      - 烽火（PROFILE.telnet_enable == "fhtool"）：走 8080 上的 fh_tool 加密 RPC
-        DeviceReboot。**不需要登录、不需要超级密码**，所以即使 telnet 被锁、
-        网页会话被占，这条路依然可用 —— 这正是它作为解锁手段的价值。
-      - 贝尔：走管理页 POST /system.cgi?reboot（要先登录超级账号）。
-    返回是否成功恢复。
-    """
-    if PROFILE.telnet_enable == "fhtool":
-        mac = (MAC.value or "").strip()
-        try:
-            import fhtool
-        except Exception as e:  # noqa: BLE001
-            print(f"[!] 无法加载 fhtool 后端（{e!r}），改走网页接口重启。")
-            return reboot_router()
-        if not fhtool.normalize_mac(mac):
-            print("[!] 未填写光猫 MAC，无法用 fh_tool 重启，改走网页接口。")
-            return reboot_router()
-        print(f"[*] 通过 fh_tool RPC 重启光猫（MAC {fhtool.normalize_mac(mac)}）...")
-        try:
-            client = fhtool.FhClient(NET.router_ip, mac, port=NET.web_port, timeout=8.0)
-            client.reboot()
-        except Exception as e:  # noqa: BLE001
-            print(f"[!] fh_tool 重启失败：{type(e).__name__}: {e}")
-            print("    改走网页接口重启 ...")
-            return reboot_router()
-        print("[✓] 设备已接受重启指令")
-        return _wait_after_reboot()
-    return reboot_router()
-
-def _web_logout(op, quiet=False):
-    """主动退出网页登录，释放那个唯一的超级账号会话。"""
-    try:
-        _web_get(op, web_base() + "/login.cgi?out")
-        if not quiet:
-            print("[*] 已退出网页登录（释放会话）")
-    except Exception:
-        pass
-
-def _web_login_with_retry(retry_seconds=None, purpose="操作"):
-    """获取一个可用的超级账号网页会话，返回 (opener, ok)。
-
-    超级账号同一时间只允许一个网页会话：若它已在别的浏览器登录，会返回
-    HTTP 200 + "用户xxx已经登录，请稍后重试"。此时先等待会话超时释放
-    （retry_seconds，默认 WEB_SESSION_RETRY），仍不通则询问是否重启光猫
-    （重启会清掉所有网页会话，是最可靠的解法）。
-
-    **只有贝尔（移动版）有这条单会话限制。** 烽火的网页后端允许多会话，
-    实测从不会返回「已经登录」；所以烽火机型不做长等待、也不弹重启询问 ——
-    真登录失败就是账号密码不对，等 40 分钟毫无意义，只会让用户以为卡死。
-    """
-    if PROFILE.family == "fh":
-        retry_seconds = 0
-    if retry_seconds is None:
-        retry_seconds = WEB_SESSION_RETRY
-    deadline = time.time() + retry_seconds
-    while True:
-        try:
-            status, body, op = _web_login()
-        except Exception as e:
-            print(f"[!] 网页登录请求失败: {e!r}")
-            break
-
-        if status == 299:
-            print(f"[✓] 超级账号登录成功（准备{purpose}）")
-            return op, True
-
-        # 登录未通过（HTTP 200 + 登录页）
-        if "已经登录" in body:
-            if PROFILE.family == "fh":
-                # 理论上到不了这里；真到了说明这版烽火固件也加了限制。
-                print(f"[!] 超级账号 {WEB.username} 当前已在网页在线（单会话限制）。")
-                print("[!] 烽火机型一般没有这条限制，请先退出光猫网页上的登录，再重试。")
-                break
-            remain = max(0, int(deadline - time.time()))
-            if remain > 0:
-                print(f"[!] 超级账号 {WEB.username} 当前已在网页在线（单会话限制），"
-                      f"等待其超时释放 ...（剩余约 {remain // 60} 分钟；Ctrl+C 可随时中止）")
-                time.sleep(min(WEB_SESSION_POLL, remain))
-                continue
-            # 等了很久仍被占用 → 询问是否重启光猫强行清掉所有会话
-            print(f"[!] 等待 {retry_seconds // 60} 分钟后网页会话仍被占用。")
-            print("[!] 提示：重启光猫会立刻清掉所有网页会话，也是解开 telnet "
-                  "认证锁定的办法（本工具用管理页的 /system.cgi?reboot 接口）。")
-            try:
-                ans = input("现在重启光猫吗？输入 YES 执行：").strip()
-            except EOFError:
-                ans = ""
-            if ans == "YES":
-                if reboot_router():
-                    print(f"[*] 重启完成，重新尝试{purpose} ...")
-                    deadline = time.time() + retry_seconds
-                    continue
-                print("[!] 重启未成功或设备未恢复。")
-            break
-        m = re.search(r"<font[^>]*>(.*?)</font>", body, re.S)
-        print(f"[!] 网页登录失败：{m.group(1).strip() if m else '未知错误（HTTP ' + str(status) + '）'}"
-              f"，请检查 WEB.username / WEB.password 是否与光猫一致。")
-        break
-    return None, False
-
-def ensure_model_mac(quiet=False):
-    """确保 MAC.value 有值；烽火机型可直接从设备读回，不用用户手抄。
-
-    为什么值得单独做：烽火的 fh_tool 加密密钥 = SHA256(MAC)，
-    MAC 抄错一位算出来的密钥就全错，设备只会回一个 403 —— 从错误信息
-    完全看不出是「抄错」还是「协议不对」，排查成本极高。
-    而设备在 8080 上有个**无需认证**的接口就能把 MAC 读回来：
-      GET /cgi-bin/ajax?ajaxmethod=web_get_brmad → {"brmad": "70D51E046CEC"}
-    所以能自动读就自动读，读不到再退回用户手填的值。
-
-    返回最终生效的 MAC（可能为空串）。
-    """
-    if MAC.value:
-        return MAC.value
-    if PROFILE.telnet_enable != "fhtool":
-        return MAC.value
-    try:
-        import fhtool
-    except Exception:  # noqa: BLE001
-        return MAC.value
-    mac = fhtool.probe_mac(NET.router_ip, port=NET.web_port, timeout=6.0)
-    if mac:
-        MAC.set(mac)
-        if not quiet:
-            print(f"[*] 已从设备读回 MAC: {mac}（无需手填）")
-    return MAC.value
 
 
-def enable_telnet_via_fhtool(mac, retry_seconds=None):
-    """烽火机型：用 8080 上的 fh_tool 加密 RPC 直接开启 Telnet。
-
-    为什么走这条路：烽火的网页里没有「一键开 telnet」的按钮，但设备在
-    8080 上开了一个**无需登录**的 fh_tool RPC，请求体用 MAC 派生的 AES
-    加密 —— 知道 MAC 就等于有权限。发一个 TelnetEnable{"telnet":"1"} 即可。
-
-    这条路径不碰网页会话，所以不受「单会话限制」影响，也不需要超级密码。
-    """
-    if is_port_open(NET.router_ip, NET.telnet_port):
-        print(f"[✓] 检测到 Telnet 已开启（{NET.router_ip}:{NET.telnet_port}），跳过开启步骤。")
-        return
-    try:
-        import fhtool
-    except Exception as e:  # noqa: BLE001
-        print(f"[!] 无法加载 fhtool 后端（{e!r}），请手动开启 Telnet。")
-        sys.exit(1)
-    mac = ensure_model_mac()
-    if not fhtool.normalize_mac(mac):
-        print("[!] 烽火机型需要「光猫 MAC」才能开启 Telnet（请在界面填写或配置 [device] mac）。")
-        print("    提示：把电脑接在光猫上时，程序会自动从设备读回 MAC，无需手抄。")
-        sys.exit(1)
-
-    print(f"[*] 通过 fh_tool RPC 开启 Telnet（MAC {fhtool.normalize_mac(mac)}）...")
-    client = fhtool.FhClient(NET.router_ip, mac, port=NET.web_port, timeout=8.0)
-    try:
-        client.telnet_enabled(True)
-    except Exception as e:  # noqa: BLE001
-        print(f"[!] fh_tool 开启 Telnet 失败：{type(e).__name__}: {e}")
-        print("    请确认设备 8080 端口可访问、MAC 填的是光猫背面的那个。")
-        sys.exit(1)
-    # 等 telnetd 起来
-    for _ in range(15):
-        if is_port_open(NET.router_ip, NET.telnet_port, timeout=2):
-            print(f"[✓] Telnet 已开启（{NET.router_ip}:{NET.telnet_port}）")
-            return
-        time.sleep(1)
-    print("[!] fh_tool 返回成功，但 telnet 端口仍未监听。请稍等再试，或重启光猫。")
-    sys.exit(1)
 
 
-def enable_telnet_via_gch(host=None, telnet_pwd=None, web_user=None,
-                          web_pass=None, enable_wan=False, dry_run=False):
-    """星网锐捷 SG350H：走 .gch 配置页 + AES 加密表单提交开启 Telnet。
-
-    为什么和贝尔分开：贝尔只要 POST 一个 `/system.cgi?telnet+on` 就完事，
-    而星网锐捷这套要先登录、再从配置页里抓**第二个** session_token，最后提交
-    一整个表单（密码还是 AES 加密 + URL 编码的）。细节和踩过的坑都写在
-    sg350h_telnet.py 的文档串里，这里只负责接到统一的日志/退出约定上。
-
-    取不到 sg350h_telnet.py 时直接退出 —— 它和 flash.py 一样是运行时用
-    importlib 从程序目录加载的，打包漏带会报 ModuleNotFoundError。
-    """
-    if _telnet_probe_open():
-        print(f"[✓] 检测到 Telnet 已开启（{NET.router_ip}:{NET.telnet_port}），跳过开启步骤。")
-        return
-
-    try:
-        sg = _load_sg_module()
-    except Exception as e:  # noqa: BLE001
-        print(f"[!] 无法加载 sg350h_telnet.py（{e!r}），请手动开启 Telnet。")
-        sys.exit(1)
-
-    host = host or NET.router_ip
-    pwd = telnet_pwd or PROFILE.telnet_password or sg.TELNET_PASS_DEFAULT
-    user = web_user or WEB.username
-    wpwd = web_pass if web_pass is not None else WEB.password
-
-    print(f"[*] 通过网页（{user}）开启 Telnet：{host}，账号 {sg.TELNET_USER} ...")
-    if dry_run:
-        print("[*] 只读模式：只读取当前配置，不提交任何修改。")
-    res = sg.run(host=host, telnet_pwd=pwd, web_user=user, web_pass=wpwd,
-                 enable_wan=enable_wan, dry_run=dry_run, verbose=False)
-    for s in res.get("steps") or []:
-        print(f"    {'[✓]' if s['ok'] else '[✗]'} {s['step']} {s['detail']}")
-    if not res.get("ok"):
-        print(f"[!] 开启 Telnet 失败：{res.get('error') or '未知原因'}")
-        print("    提示：先确认已经恢复出厂（reset 按住 30 秒以上），"
-              "电脑地址在 192.168.1.x 网段。")
-        sys.exit(1)
-    print(f"[✓] Telnet 已开启（{host}:{NET.telnet_port}，账号 {sg.TELNET_USER} / 密码 {pwd}）")
-    print("    注意：设备重启后 telnet 会自动关闭，刷机前要重新跑一次。")
-    # 端口状态刚变过，缓存里那个「之前是关闭」已经过时；但也不能马上再探
-    # 一次（那会把紧接着的登录连接挤进限流窗口）。直接把时间戳归零即可：
-    # 下一次 _telnet_probe_open() 会重新真探，而且不会触发冷却等待。
-    _TELNET_PROBE["at"] = 0.0
 
 
-def _load_sg_module():
-    """加载 SG350H 后端模块（打包成 exe 后它在解包目录里）。
-
-    不能简单 `import sg350h_telnet`：打包后的 exe 里源码目录不在 sys.path 上，
-    只有解包目录（sys._MEIPASS）。查找顺序和 find_stock2ubi() 一致 ——
-    **工具目录优先**，用户替换 exe 同目录那份就生效。
-    """
-    try:
-        import sg350h_telnet as mod   # 源码目录直接 import（开发/命令行）
-        return mod
-    except ImportError:
-        pass
-    import importlib.util
-    roots = []
-    if getattr(sys, "frozen", False):
-        roots.append(os.path.dirname(os.path.abspath(sys.executable)))
-        _mp = getattr(sys, "_MEIPASS", None)
-        if _mp:
-            roots.append(_mp)
-    roots.append(os.path.dirname(os.path.abspath(__file__)))
-    roots.append(os.getcwd())
-    for root in roots:
-        cand = os.path.join(root, "sg350h_telnet.py")
-        if os.path.isfile(cand):
-            spec = importlib.util.spec_from_file_location("sg350h_telnet", cand)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod
-    raise FileNotFoundError("找不到 sg350h_telnet.py（应与程序放在一起）")
 
 
-def enable_telnet_via_web(retry_seconds=None):
-    """通过超级账号网页接口自动开启 Telnet（免拆机）。
 
-    原理（XG-040G-MD 移动版"中国移动 HGW"管理页，已实测）：
-      1) login.cgi 接受明文 POST（无需浏览器那套 RSA/AES 加密）：
-         newMethodLogin=1&name=超级账号&pswd=超级密码，HTTP 299 表示登录成功；
-      2) system.cgi?telnet 只返回配置页，真正开启是页面 JS 发出的
-         POST /system.cgi?telnet+on  （注意 + 必须是字面量，不能编码成 %2B；
-          设备端不校验页面里的 csrf_token），成功时返回 "Factory Telnet on !"。
-      3) 开启后主动 login.cgi?out 退出，释放这个唯一会话。
-    """
-    if is_port_open(NET.router_ip, NET.telnet_port):
-        print(f"[✓] 检测到 Telnet 已开启（{NET.router_ip}:{NET.telnet_port}），跳过网页开启步骤。")
-        return
 
-    base = web_base()
-    print(f"[*] 通过超级账号登录网页（{WEB.username}）自动开启 Telnet ...")
-    op, ok = _web_login_with_retry(retry_seconds, purpose="开启 Telnet")
-    if ok:
-        try:
-            print(f"[*] 当前 Telnet 开关状态: {_telnet_state(op)}")
-        except Exception:
-            pass
-        try:
-            st, res = _web_post(op, base + "/system.cgi?telnet+on")
-            print(f"[*] POST system.cgi?telnet+on -> HTTP {st} {res!r}")
-        except Exception as e:
-            print(f"[!] system.cgi?telnet+on 请求失败: {e!r}")
-        # 等待 telnetd 起来
-        telnet_ok = False
-        for _ in range(15):
-            time.sleep(1)
-            if is_port_open(NET.router_ip, NET.telnet_port):
-                telnet_ok = True
-                break
-        try:
-            print(f"[*] 开启后页面状态字段: {_telnet_state(op)}")
-        except Exception:
-            pass
-        _web_logout(op)
-        if not telnet_ok:
-            print(f"[!] 操作后 Telnet（{NET.router_ip}:{NET.telnet_port}）仍未开启，"
-                  f"请确认该型号/固件支持本方式，或手动到网页开启。")
-            sys.exit(1)
-        print("[✓] Telnet 已开启")
-        return
 
-    print("[✗] 无法自动开启 Telnet。请手动操作后重试：")
-    print("    1) 浏览器登录 http://192.168.1.1（超级账号 " + WEB.username + " / 超级密码）")
-    print("    2) 管理页 → 设备管理 → 设备重启（清掉占用中的网页会话）")
-    print("    3) Telnet 设置页点「开启」按钮，或直接运行本工具（检测到 23 端口已开会自动跳过网页步骤）")
-    sys.exit(1)
 
-def enable_ftp_via_web(retry_seconds=None):
-    """通过超级账号网页接口自动开启 FTP 服务（su 提权的前提）。
 
-    为什么必须开 FTP：提权账号 user_ftp 只在 FTP 服务启用后由 IGD FTP Server
-    动态注入 /etc/passwd；没开 FTP 时 `su user_ftp` 会报 su: unknown user user_ftp，
-    拿不到 root，也就无法读 /dev/mtd*（dd 会被 busybox 直接拒绝）。
 
-    原理（/storage.cgi 就是管理页的"FTP 服务器"页面，已实测）：
-      1) GET /storage.cgi，从页面里抓 csrf_token（每次会话不同）；
-      2) POST /storage.cgi?ftp_config，body 为 ftp_en=true&csrf_token=<token>，
-         需带 Referer: http://<ip>/storage.cgi；
-      3) 回读页面 FtpEnable 字段确认；端口 21 约 1 秒内变为 OPEN。
 
-    注意：**不带 csrf_token 的 POST 会返回 302 并作废当前会话**，所以必须抓取。
-    """
-    if is_port_open(NET.router_ip, FTP_PORT):
-        print(f"[✓] 检测到 FTP 已开启（{NET.router_ip}:{FTP_PORT}），跳过网页开启步骤。")
-        return
 
-    base = web_base()
-    print(f"[*] 通过超级账号登录网页（{WEB.username}）自动开启 FTP ...")
-    op, ok = _web_login_with_retry(retry_seconds, purpose="开启 FTP")
-    if not ok:
-        print("[✗] 无法自动开启 FTP。请手动操作后重试：")
-        print("    浏览器登录 http://192.168.1.1 → 存储/FTP 页面 → 勾选「FTP 服务器」并保存")
-        sys.exit(1)
-
-    try:
-        _, page = _web_get(op, base + "/storage.cgi")
-        m = re.search(r"csrf_token=([A-Za-z0-9]+)", page)
-        if not m:
-            print("[!] 没能从 /storage.cgi 页面里抓到 csrf_token，无法安全提交。")
-            _web_logout(op)
-            sys.exit(1)
-        token = m.group(1)
-        cur = re.search(r"FtpEnable\s*:\s*(\d+)", page)
-        print(f"[*] 当前 FTP 开关状态: {cur.group(1) if cur else '未知'}")
-
-        body = f"ftp_en=true&csrf_token={token}".encode()
-        req = urllib_request.Request(
-            base + "/storage.cgi?ftp_config", data=body,
-            headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                     "X-Requested-With": "XMLHttpRequest",
-                     "Referer": base + "/storage.cgi"})
-        with op.open(req, timeout=15) as r:
-            st = r.status
-            r.read()
-        print(f"[*] POST storage.cgi?ftp_config (ftp_en=true) -> HTTP {st}")
-
-        ftp_ok = False
-        for _ in range(20):
-            time.sleep(1)
-            if is_port_open(NET.router_ip, FTP_PORT):
-                ftp_ok = True
-                break
-        try:
-            _, page2 = _web_get(op, base + "/storage.cgi")
-            m2 = re.search(r"FtpEnable\s*:\s*(\d+)", page2)
-            print(f"[*] 开启后页面状态字段: {m2.group(1) if m2 else '未知'}")
-        except Exception:
-            pass
-    finally:
-        _web_logout(op)
-
-    if not ftp_ok:
-        print(f"[!] 操作后 FTP（{NET.router_ip}:{FTP_PORT}）仍未开启。")
-        print("[!] 没有 FTP 就无法用 su user_ftp 提权，备份/刷写都无法进行。")
-        sys.exit(1)
-    print("[✓] FTP 已开启（su user_ftp 提权路径已就绪）")
 
 def parse_args(argv):
     """命令行参数：--mode telnet|ftp|backup|flash|stock2ubi、--no-enable-telnet、
@@ -2779,91 +2286,6 @@ def collect_device_info(tn):
     return info
 
 
-def _collect_sg_info(tn, info):
-    """补齐星网锐捷 SG350H 的设备身份（型号 / SN / 版本 / MAC）。
-
-    为什么单独一个函数：SG350H 既没有 cfgcli（贝尔），也没有 fh_tool（烽火），
-    上面 collect_device_info 的两条主路在这里全部失效。实测唯一稳定、且
-    **不需要 root** 的来源是网页状态页 —— 那 6 个 td 正好是用户报修时会
-    被客服问到的字段，属于设备自报的权威值。
-
-    失败不抛异常：备份本身不依赖这些字段，只是 device.json 里少几行。
-    """
-    def _put(key, value):
-        value = (value or "").strip()
-        if value and not info.get(key):
-            info[key] = value
-
-    # 1) 网页状态页（首选：设备渲染给用户看的字段）
-    try:
-        mod = _load_sg_module()
-        dev = mod.Device(NET.router_ip, timeout=15)
-        if dev.login(WEB.username, WEB.password):
-            _, body = dev.request(
-                "getpage.gch?pid=1002&nextpage=status_dev_info_t.gch")
-            fields = mod.parse_dev_info(body.decode("utf-8", "replace"))
-            # 字段名是中文（页面上就这么写的），映射到清单里的英文键
-            mapping = {
-                "设备型号": "ModelName",
-                "设备标识号": "SerialNumber",
-                "硬件版本号": "HardwareVersion",
-                "软件版本号": "SoftwareVersion",
-                "BOOT版本号": "BootVersion",
-                "运营商": "Manufacturer",
-            }
-            for src, dst in mapping.items():
-                _put(dst, fields.get(src))
-            print(f"[*] 已从网页状态页读取设备信息"
-                  f"（{fields.get('设备型号', '?')} / "
-                  f"SN {fields.get('设备标识号', '未知')}）")
-    except Exception as e:  # noqa: BLE001
-        print(f"[*] 网页状态页读取设备信息失败（{e}），继续用其它来源。")
-
-    # 2) /tagparam/paramtag 兜底（状态页拿不到时补型号/SN）
-    if not info.get("ModelName") or not info.get("SerialNumber"):
-        try:
-            out = run_cmd(tn, "strings /tagparam/paramtag 2>/dev/null | head -20",
-                          timeout=20)
-            vals = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
-            for v in vals:
-                # 型号：形如 SG350H / SG350 / SG351H
-                if re.fullmatch(r"SG\d{3}H?", v):
-                    _put("ModelName", v)
-                # 硬件版本：形如 HV1.0.350H
-                elif re.fullmatch(r"HV[\d.]+[A-Za-z]?", v):
-                    _put("HardwareVersion", v)
-                # 设备标识号：STAR + 8 位十六进制（与 MAC 后 6 字节对应）
-                elif re.fullmatch(r"STAR[0-9A-F]{8}", v):
-                    _put("SerialNumber", v)
-        except Exception:
-            pass
-
-    # 3) MAC：br0 的地址（与贝尔同一路径，实测可读）
-    if not info.get("MacAddress"):
-        try:
-            out = run_cmd(tn, "cat /sys/class/net/br0/address", timeout=15)
-            for ln in (out or "").splitlines():
-                ln = ln.strip()
-                if re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", ln):
-                    _put("MacAddress", ln.upper())
-                    break
-        except Exception:
-            pass
-
-    # 4) 内核版本（/proc/version 可读，和贝尔/烽火同一个文件名）
-    if not info.get("KernelVersion"):
-        try:
-            out = run_cmd(tn, "cat /proc/version", timeout=15)
-            for ln in (out or "").splitlines():
-                if "Linux version" in ln:
-                    _put("KernelVersion", ln.strip())
-                    break
-        except Exception:
-            pass
-
-    if not info.get("ModelName") and PROFILE.model is not None:
-        info["ModelNameFromProfile"] = (
-            getattr(PROFILE.model, "name", "") or PROFILE.model.key)
 
 def _manifest_path(backup_dir):
     return os.path.join(backup_dir, DEVICE_MANIFEST)
@@ -3099,69 +2521,8 @@ def probe_host_reachable(tn, local_ip, port, timeout=8):
     return ("pong" in out), out
 
 
-def _backup_one_stock2ubi(i, name, base_url, backup_dir):
-    """用一个分区：直接从设备上 stock2ubi 的 HTTP 服务下载 /backup/{i}。
-
-    为什么这条路最省事（烽火实测）：
-      - 方向是「主机 → 设备」，属于主机出站连接，不受主机防火墙入站规则
-        影响（tftp/curl 那种「设备连主机」会被 firewalld 的 public zone 挡掉，
-        实测设备侧报 No route to host / tftp: timeout）；
-      - 不需要设备上有 curl/tftp/nc，只要有能跑起来的 an758x-stock2ubi；
-      - 实测 3MB 分区 0.4 秒（约 7.5MB/s），比 telnet base64 中转快得多。
-
-    stock2ubi 自己**不做任何校验**（它只把 /dev/mtdN 原样吐出来），所以
-    大小校验和 SHA256 都由本函数补上，并最终写进 device.json。
-    """
-    fname = f"mtd{i}_{name}.bin"
-    filepath = os.path.join(backup_dir, fname)
-    print(f"  → 备份 mtd{i} ({name}) ...")
-    try:
-        os.remove(filepath)
-    except OSError:
-        pass
-
-    url = f"{base_url}/backup/{i}"
-    h = hashlib.sha256()
-    got = 0
-    t0 = time.time()
-    try:
-        with urllib_request.urlopen(url, timeout=120) as r, open(filepath, "wb") as f:
-            while True:
-                chunk = r.read(256 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
-                h.update(chunk)
-                got += len(chunk)
-    except Exception as e:  # noqa: BLE001
-        print(f"[!] 从 {url} 下载 mtd{i} ({name}) 失败：{e}")
-        sys.exit(1)
-
-    _check_backup_file(i, name, filepath)
-    dt = max(time.time() - t0, 1e-6)
-    print(f"    SHA256 {h.hexdigest()}")
-    print(f"    耗时 {dt:.1f}s（{got / 1024 / dt:.0f} KB/s）")
 
 
-def _stock2ubi_ensure_running(tn, local_ip, ignore_kernel=False):
-    """确保设备上的 an758x-stock2ubi 正在跑，返回它的 base URL。
-
-    已经有人在跑（3333 端口在监听）就直接复用 —— 可能是用户自己在网页里
-    开的，没必要杀掉重开。
-    """
-    if is_port_open(NET.router_ip, STOCK2UBI_PORT, timeout=2):
-        print(f"[*] {STOCK2UBI_PORT} 端口已在监听，复用设备上已有的 an758x-stock2ubi。")
-        return f"http://{NET.router_ip}:{STOCK2UBI_PORT}"
-
-    path = find_stock2ubi()
-    if not path:
-        print(f"[!] 找不到 {STOCK2UBI_FILE}，无法用 stock2ubi 方式备份。")
-        print("[!] 请把它放到本工具同目录，或用 --stock2ubi-file 指定路径。")
-        print(f"[!] 下载地址: {STOCK2UBI_PROJECT_URL}")
-        sys.exit(1)
-    run_stock2ubi(tn, local_ip, path, ignore_kernel=ignore_kernel,
-                  open_browser=False)
-    return f"http://{NET.router_ip}:{STOCK2UBI_PORT}"
 
 
 def backup_all_partitions(tn, local_ip, backup_dir, transport=None):
@@ -3254,64 +2615,7 @@ def backup_all_partitions(tn, local_ip, backup_dir, transport=None):
     model = _display_model_name(info)
     print(f"[✓] 设备信息: {model} / SN {sn}")
 
-def _find_factory_partition(backup_dir):
-    """在备份目录里找 factory 分区文件，返回路径或 None。
 
-    不同机型的分区名不一样（烽火叫 factory，某些 AN7581 叫 fhdata 或
-    factory_data），所以按「文件名里带 factory」优先，其次按 mtd 号找
-    名字含 factory 的分区。
-    """
-    try:
-        names = sorted(os.listdir(backup_dir))
-    except OSError:
-        return None
-    for fn in names:
-        if fn.endswith(".bin") and "factory" in fn.lower() and "1m" not in fn.lower():
-            return os.path.join(backup_dir, fn)
-    return None
-
-def _maybe_build_factory_1m(backup_dir):
-    """烽火机型备份后自动生成 OpenWrt 用的 1 MiB factory 镜像。
-
-    生成失败不影响备份本身（备份已经落盘），只打印警告 —— 用户可以
-    之后用 fiberhome-factory 图形工具手工生成。
-    """
-    if PROFILE.family != "fh":
-        return
-    src = _find_factory_partition(backup_dir)
-    if not src:
-        print("[!] 备份里没找到 factory 分区，跳过 1 MiB factory 镜像生成。")
-        print("    刷 OpenWrt 前需要手工生成，否则无线和光模块会不工作。")
-        return
-    out = os.path.join(backup_dir, FACTORY_1M_NAME)
-    if os.path.isfile(out) and os.path.getsize(out) == 0x100000:
-        print(f"[✓] {FACTORY_1M_NAME} 已存在，跳过生成。")
-        return
-    print(f"[*] 正在从 {os.path.basename(src)} 生成 {FACTORY_1M_NAME} ...")
-    try:
-        import fhfactory
-        data = open(src, "rb").read()
-        files, warning = fhfactory.extract_files(data)
-        if warning:
-            print(f"[!] {warning}")
-        image = fhfactory.build_factory_image(files)
-        info = fhfactory.describe(image)
-        with open(out, "wb") as f:
-            f.write(image)
-    except Exception as e:
-        print(f"[!] 生成 {FACTORY_1M_NAME} 失败：{e}")
-        print("    不影响备份本身。可以稍后用 fiberhome-factory 图形工具手工生成：")
-        print("    https://github.com/22p/fiberhome-factory")
-        return
-    print(f"[✓] 已生成 {FACTORY_1M_NAME}（{len(image)} 字节）")
-    print(f"    基础 MAC: {info['mac']}")
-    print(f"    PON SN  : {info['pon_sn']}")
-    print(f"    整机 SN : {info['device_sn']}")
-    print(f"    PON 校准: {'有' if info['pon_present'] else '无'}"
-          f"    Wi-Fi EEPROM: {'有' if info['wifi_present'] else '无'}")
-    if not info["pon_present"] or not info["wifi_present"]:
-        print("[!] 注意：缺 PON 校准或 Wi-Fi EEPROM，刷完 OpenWrt 后")
-        print("    光模块或无线可能不工作。请确认 factory 分区备份完整。")
 
 def _expected_size(idx: int) -> int:
     """取该分区的期望字节数（优先实时分区表）；未知则给一个宽松的默认值。"""
@@ -3327,652 +2631,88 @@ def _norm_model_name(name):
     return "".join(ch for ch in (name or "") if ch.isalnum()).upper()
 
 
-def check_uboot_flash_allowed(model_name, part_number=""):
-    """判断当前机型能否刷 tcboot.bin，返回 (allowed, reason, is_warning_only)。
-
-    allowed=False  → 必须中止（黑名单，实测会变砖）
-    allowed=True, is_warning_only=True → 放行但要警告（没验证过的机型）
-    allowed=True, is_warning_only=False → 正常放行（已知可用）
-
-    **为什么按机型而不是按 MAC/SN 判断**：tcboot 能不能用取决于机器的
-    U-Boot 布局与运营商版本，跟单台设备的 MAC 无关；而机型名是设备自己
-    从 cfgcli 报上来的，用户改不了，比让用户选下拉框可靠。
-
-    **两条独立证据**（任一命中黑名单就拦）：
-      1. `ModelName` —— 主证据，来自 cfgcli/TR069，实测 MF 报 XG-040G-MF
-      2. `PartNumber` —— 板级物料号，工厂区烧的，比 TR069 更底层；
-         ModelName 读不出来时靠它兜底
-
-    model_name 和 part_number 都为空时按「未知机型」处理 —— 只警告不拦。
-    理由：读不到机型名通常是因为设备刚重启 / cfgcli 暂时不可用，直接拒绝
-    会让正常的 MD 用户也刷不了；而真正的黑名单机型（MF）是能正常报出
-    机型名和物料号的。
-    """
-    # 只接受「像设备型号」的值：纯 ASCII 字母数字/连字符/下划线/空格。
-    # 为什么要过滤：机型档案的中文名（「烽火 HG5585F CT（电信版）」）也可能
-    # 顺着 device.json 传进来。它不是设备型号，拿去比对黑名单永远不匹配，
-    # 却会让「未知机型 → 警告」这条分支失效 —— 等于静默放行。所以这里
-    # 直接把它当成「读不到型号」处理。
-    raw = (model_name or "").strip()
-    if raw and not all(c.isascii() and (c.isalnum() or c in "-_ ") for c in raw):
-        raw = ""
-    norm = _norm_model_name(raw)
-    part = (part_number or "").strip().upper()
-
-    # --- 证据 1：机型名黑名单 ---
-    for bad in UBOOT_FLASH_BLOCKED_MODELS:
-        if norm and norm == _norm_model_name(bad):
-            return False, (
-                f"本机是 {raw}，**禁止**刷入 tcboot.bin！\n\n"
-                f"已有用户给 {bad} 刷 tcboot 后直接变砖，\n"
-                "只能拆机接串口进 XMODEM 模式救砖（耗时且不保证成功）。\n\n"
-                "tcboot.bin 只适配贝尔 XG-040G-MD / XG-140G-MD（移动版）。"), False
-
-    # --- 证据 2：物料号黑名单（机型名读不到时的兜底）---
-    for bad in UBOOT_FLASH_BLOCKED_PARTNUMBERS:
-        if part and part == bad.upper():
-            shown = raw or "读不到机型名"
-            return False, (
-                f"本机物料号 {part}（{shown}）属于 **禁止** 刷 tcboot 的批次！\n\n"
-                "实测该物料号对应的机型是 XG-040G-MF，\n"
-                "刷 tcboot 后直接变砖，只能拆机接串口进 XMODEM 救砖。\n\n"
-                "tcboot.bin 只适配贝尔 XG-040G-MD / XG-140G-MD（移动版）。"), False
-
-    # --- 未验证机型：放行但警告 ---
-    for untested in UBOOT_FLASH_UNTESTED_MODELS:
-        if norm and norm == _norm_model_name(untested):
-            return True, (
-                f"本机是 {raw} —— 这个机型**没有验证过**能否用 tcboot.bin。\n\n"
-                f"{untested} 和 {UBOOT_FLASH_BLOCKED_MODELS[0]} 都是 AN7583 芯片，\n"
-                f"而 tcboot.bin 是给 AN7581（XG-040G-MD / XG-140G-MD）编的；\n"
-                f"{UBOOT_FLASH_BLOCKED_MODELS[0]} 已经实测刷了必砖，\n"
-                f"{untested} 目前只是没人试过。\n\n"
-                "如果继续，出问题只能拆机用 XMODEM 救砖。"), True
-
-    # --- 两个字段都读不到：未知机型，警告 ---
-    if not norm and not part:
-        return True, (
-            "读不到设备机型名和物料号，无法确认 tcboot.bin 是否适用本机。\n"
-            "tcboot.bin 只适配贝尔 XG-040G-MD / XG-140G-MD（移动版）；\n"
-            "XG-040G-MF 实测刷入后变砖，只能拆机用 XMODEM 救砖。"), True
-
-    return True, "", False
 
 
-def flash_uboot(tn, local_ip, model_name="", part_number=""):
-    """用 HTTP 上传 U-Boot 并 dd 写入 /dev/mtdblock0，然后回读校验（危险操作）
 
-    model_name / part_number 是设备自报的机型与物料号（collect_device_info
-    拿到的 ModelName / PartNumber）。传进来是为了在**写任何字节之前**拦掉
-    已知会变砖的机型，见 check_uboot_flash_allowed()。
-    """
-    # === 第一道闸：机型/物料号黑名单 ===
-    # 放在最前面，连 curl 检测都不做 —— 黑名单机型不该有任何上传动作。
-    allowed, reason, _warn = check_uboot_flash_allowed(model_name, part_number)
-    if not allowed:
-        print(f"\n[✗] 已中止：{reason}")
-        print("[✗] 未向设备写入任何数据。")
-        sys.exit(1)
-
-    print("[*] 上传 U-Boot 并使用 dd 写入 /dev/mtd0 ...")
-
-    if not device_has_curl(tn):
-        print("[!] 设备上没有 curl，无法使用 HTTP 方式上传 U-Boot。")
-        sys.exit(1)
-
-    uboot_size = os.path.getsize(UBOOT_FILE)
-    with start_temp_server(serve_dir=".", recv_dir=".", local_ip=local_ip,
-                           allow_ip=NET.router_ip) as srv:
-        print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
-        ok, _ = probe_host_reachable(tn, local_ip, srv.port)
-        if not ok:
-            print("[!] 光猫连不上这个地址，先不下载 U-Boot。")
-            firewall_help(srv.port, local_ip)
-            sys.exit(1)
-        tn.write(f"curl -s -o /tmp/uboot.bin http://{local_ip}:{srv.port}/{UBOOT_FILE}\n".encode())
-        if not wait_for(tn, "#", timeout=120):
-            print("[!] U-Boot 下载超时")
-            firewall_help(srv.port, local_ip, reason="下载 U-Boot 时设备没连上来。")
-            sys.exit(1)
-
-    print("[*] 校验 U-Boot 文件...")
-    tn.write(b"sha512sum /tmp/uboot.bin\n")
-    ret = read_until_prompt(tn, ["#".encode()], timeout=30)
-    lines = [l for l in ret.split("\n") if l.strip()]
-    print("   ", lines[0] if lines else "(无输出)")
-    if not lines or not lines[0].startswith(EXPECTED_SHA512):
-        print("[!] U-Boot 校验失败，可能你使用的不是自带的tcboot镜像，程序将继续运行。")
-    else:
-        print("[✓] U-Boot 校验通过")
-        # sys.exit(1)
-
-    # === 关键：使用 dd 写入 /dev/mtdblock0 ===
-    # 为什么写完不能立刻回读判定（实测踩过）：
-    #   /dev/mtdblock0 是**块设备**，dd 写下去的数据先落到 block 层的页缓存，
-    #   dd 退出（close）只保证把数据交给 mtdblock，**不保证**已经写进 flash
-    #   芯片：mtdblock 由内核的 mtd_blktrans 线程异步完成擦除+写入，dd 返回时
-    #   写请求可能还在队列里。而校验用的 /dev/mtd0 是**字符设备**，直接读芯片
-    #   （不走块层缓存），所以这时读回来的还是旧数据，要等一会儿才变成新数据。
-    #   ⇒ 写完马上读一次就断言失败属于误判，必须轮询等待。
-    # 对策：写完先 sync 推一次，然后**轮询回读**直到哈希匹配或超时。
-    tn.write(b"dd if=/tmp/uboot.bin of=/dev/mtdblock0; echo DD_RC=$?\n")
-    ret = read_until_prompt(tn, ["#".encode()], timeout=120)
-    m = re.search(r"DD_RC=(\d+)", ret)
-    if m and m.group(1) != "0":
-        print(f"[!] dd 写入失败（返回码 {m.group(1)}），未做后续校验。")
-        sys.exit(1)
-
-    if not verify_mtd_hash(tn, 0, EXPECTED_SHA512, label="U-Boot"):
-        print("[!] 请想办法手动还原回去，以免你的光猫变成砖。")
-        sys.exit(1)
-
-    print("[✓] 刷写完成！")
-
-def verify_mtd_hash(tn, index, expected_sha, label=None,
-                    timeout=None, interval=None):
-    """回读 /dev/mtd{index} 并校验 SHA512，**轮询等待写入生效**。
-
-    写 mtdblock 后数据要过一会儿才真正进 flash（见 flash_uboot 注释），
-    所以这里不能读一次就下结论：循环「sync → dd 回读 → sha512sum」直到
-    匹配或超时。返回 True/False。
-
-    注意读取用 /dev/mtdN（字符设备，直读芯片）而不是 /dev/mtdblockN
-    （块设备，会命中 mtdblock 自己的缓存，可能读到还没写下去的旧数据）。
-    """
-    if label is None:
-        label = f"mtd{index}"
-    if timeout is None:
-        timeout = FLASH_VERIFY_TIMEOUT
-    if interval is None:
-        interval = FLASH_VERIFY_INTERVAL
-
-    print(f"[*] 回读 /dev/mtd{index} 校验 {label}（数据生效有延迟，最多轮询 "
-          f"{timeout} 秒，每 {interval} 秒一次）...")
-    deadline = time.time() + timeout
-    attempt = 0
-    while True:
-        attempt += 1
-        # sync 把 block 层脏页推给 mtdblock，并促使它尽快写入芯片
-        run_cmd(tn, "sync", timeout=60)
-
-        drain(tn)   # 先排空，否则上一步的 '#' 会让 expect 立刻返回空输出
-        tn.write(f"dd if=/dev/mtd{index} of=/tmp/_verify_mtd{index}.bin "
-                 f"2>/dev/null; sha512sum /tmp/_verify_mtd{index}.bin\n".encode())
-        ret = read_until_prompt(tn, ["#".encode()], timeout=120)
-        m = re.search(r"\b([0-9a-f]{128})\b", ret)
-        got = m.group(1) if m else None
-        print(f"    第 {attempt} 次回读: {got or '(无输出)'}")
-
-        if got == expected_sha:
-            print(f"[✓] {label} 校验通过（第 {attempt} 次回读）")
-            return True
-
-        if time.time() >= deadline:
-            print(f"[!] {label} 校验失败：轮询 {timeout} 秒后回读仍与期望不符"
-                  f"（最后一次: {got or '(无输出)'}）。")
-            return False
-        print(f"[!] 第 {attempt} 次回读仍是旧数据，{interval} 秒后重试 ...")
-        time.sleep(interval)
 
 
 # ============ 星网锐捷 SG350H：刷过渡系统（第 4 步 + 第 5 步）============
 
-def find_sg_file(filename):
-    """定位 SG350H 刷机文件，返回绝对路径；找不到返回 None。
-
-    查找顺序与 find_stock2ubi 一致（**工具目录优先**，方便用户自行替换）：
-    exe 目录 → PyInstaller 解包目录 → 本模块目录 → 当前目录。
-    """
-    cands = []
-    if getattr(sys, "frozen", False):
-        cands.append(os.path.dirname(os.path.abspath(sys.executable)))
-        if getattr(sys, "_MEIPASS", None):
-            cands.append(sys._MEIPASS)
-    cands.append(os.path.dirname(os.path.abspath(__file__)))
-    cands.append(os.getcwd())
-    for d in cands:
-        p = os.path.join(d, filename)
-        if os.path.isfile(p):
-            return p
-    return None
 
 
-def _sg_ascii_copy(src, ascii_name):
-    """把文件复制到临时目录并用纯 ASCII 文件名，返回 (临时目录, 完整路径)。
-
-    为什么不直接在原目录起 HTTP 服务：`sg350h过渡固件.itb.bin` 是中文名，
-    设备侧 curl 要拼 URL，中文需要百分号编码，任何一环没编码对就是 404。
-    复制一份叫 sg_initramfs.bin 省掉全部编码问题，代价只是多占一份磁盘。
-    调用方负责 shutil.rmtree(临时目录)。
-    """
-    import shutil
-    import tempfile
-    d = tempfile.mkdtemp(prefix="sgflash_")
-    dst = os.path.join(d, ascii_name)
-    shutil.copyfile(src, dst)
-    return d, dst
 
 
-def _sg_download_to_device(tn, local_ip, srv_port, url_name, remote_path,
-                           expect_size, timeout=300):
-    """让设备用 curl 把主机上的文件下到 remote_path，并核对字节数。"""
-    print(f"[*] 上传到设备: {remote_path}（{expect_size} 字节）...")
-    if not device_has_curl(tn):
-        print("[!] 设备上没有 curl，无法用 HTTP 方式上传。")
-        sys.exit(1)
-    drain(tn)   # 先排空，否则残留的 '#' 会让 expect 立刻返回空输出
-    tn.write(f"curl -s -o {remote_path} http://{local_ip}:{srv_port}/{url_name}\n".encode())
-    if not wait_for(tn, "#", timeout=timeout):
-        print("[!] 下载超时。")
-        firewall_help(srv_port, local_ip, reason="下载刷机文件时设备没连上来。")
-        sys.exit(1)
-    got = _sg_file_size(tn, remote_path)
-    if got != expect_size:
-        print(f"[!] 设备上的文件大小不符：收到 {got}，期望 {expect_size}。")
-        print("[!] 未向任何分区写入数据，设备状态未改变。")
-        sys.exit(1)
-    print(f"[✓] 上传完成（{got} 字节）")
-    return True
 
 
-def _sg_file_size(tn, remote_path):
-    """返回设备上某文件的字节数；读不到返回 -1。"""
-    out = run_cmd(tn, f"wc -c < {remote_path} 2>/dev/null", timeout=30)
-    m = re.search(r"\b(\d{2,})\b", out)
-    return int(m.group(1)) if m else -1
 
 
-def _sg_read_boot_slot(tn):
-    """读 mtd7 头部，返回 (槽号, 原始头行, flag_type 文本)。
-
-    槽号来自 BootImageNum：0 = 优先 A 槽 mtd3，1 = 优先 B 槽 mtd6。
-    读不到返回 (None, "", "")。
-
-    为什么不用 /proc/csp/versionstates 或 upgradetest：这版原厂固件里前者
-    不存在、后者被裁掉了；/tagparam/flag_type 里的 current 是「状态计数」
-    而不是槽号，拿它判断会得出错误结论（实测 current=317）。所以只认
-    mtd7 头部那一行 ASCII。
-    """
-    head = ""
-    # 优先用 strings（教程的写法）；万一这版 busybox 没编 strings，
-    # 退回 tr 把不可打印字符换行，效果一样。
-    for cmd in ("strings /dev/mtd7 2>/dev/null | head -3",
-                "dd if=/dev/mtd7 bs=512 count=1 2>/dev/null "
-                "| tr -c '[:print:]' '\\n' | head -3"):
-        out = run_cmd(tn, cmd, timeout=30)
-        m = re.search(r"BootImageNum=(0x[0-9a-fA-F]+|\d+)", out)
-        if m:
-            head = out.strip()
-            slot = _sg_parse_slot(m.group(1))
-            flag = ""
-            fout = run_cmd(tn, "cat /tagparam/flag_type 2>/dev/null", timeout=20)
-            if fout.strip():
-                flag = fout.strip()
-            return slot, head, flag
-    return None, head, ""
 
 
-def _sg_parse_slot(raw):
-    """把 BootImageNum 的字面量解析成整数，解析不了返回 None。
 
-    不能直接用 int(raw, 0)：设备头部是 `0x00000001`，但某些固件版本会打成
-    不带 0x 的 `00000001`，而 Python 3 里 `int("00000001", 0)` 会抛
-    ValueError（前导零的十进制被当作非法八进制字面量）。宁可自己剥掉，
-    也不要把「读得到但解析炸了」变成一次莫名其妙的失败。
-    """
-    s = raw.strip()
-    if not s:
-        return None
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ============================================================================
+# 机型子类（machine_*.py）
+# ============================================================================
+#
+# 贝尔 / 烽火 / 星网锐捷的机型动作分别住在 machine_bel.py / machine_fh.py /
+# machine_sg350h.py 里，一个机型一个类。改某台机器的刷机流程只需要读它那一个
+# 文件，不用在 4000 行的 flash.py 里翻。
+#
+# 桥接方式（**改动前务必看懂，否则会静默出错**）：
+#   * 子类**不 import flash**。gui.py 是用 spec_from_file_location 单独加载
+#     flash.py 的，再来一个 `import flash` 就是第二份实例，配置会串。
+#   * 子类所有外部名字都写 `self.f.XXX`，self.f 就是下面的 _Facade；它用
+#     globals() 在**调用时**取名字 —— 所以 config.py 里 `flash.XXX = ...` 这种
+#     直接赋值、以及自检脚本的 monkey-patch 都照旧生效。千万别在子类里写
+#     `rc = self.f.run_cmd` 这种局部别名，那样打桩就打不中了。
+#   * 每个机型动作在下面都有一个同名转发函数，对外仍然是 flash.XXX(...)，
+#     191 个公共名的兼容面保持不变。
+
+
+class _Facade(object):
+    """机型子类访问 flash 模块级名字的唯一通道（调用时查 globals()）。"""
+
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(
+                "flash 模块里没有 %r —— 机型子类写错了名字，"
+                "或者这个常量已经被删掉。" % (name,))
+
+
+_FACADE = _Facade()
+
+# 家族 → (模块文件名, 类名)。加机型就在这里加一行。
+_MACHINE_MODULES = {
+    "bel": ("machine_bel", "BelMachine"),
+    "fh": ("machine_fh", "FhMachine"),
+    "sg350h": ("machine_sg350h", "Sg350hMachine"),
+}
+_machine_cache = {}
+
+
+def _load_sibling(name):
+    """从程序目录加载同级 .py（打包后 / GUI 下都不保证 sys.path 有当前目录）。"""
     try:
-        if s.lower().startswith("0x"):
-            return int(s, 16)
-        return int(s.lstrip("0") or "0", 10)
-    except ValueError:
-        return None
-
-
-def sg_ensure_boot_slot(tn, local_ip):
-    """第 4 步：确认启动槽标记；被置成 B 槽时写回归零版 mtd7.bin。
-
-    返回 True 表示「可以往下刷 mtd3」，False 表示应当中止。
-    """
-    print("\n" + "-" * 56)
-    print("[*] 第 4 步：确认启动槽标记（mtd7 头部的 BootImageNum）")
-    print("-" * 56)
-    slot, head, flag = _sg_read_boot_slot(tn)
-    if head:
-        print(f"    {head}")
-    if flag:
-        print(f"    /tagparam/flag_type: {flag}"
-              f"（提醒：这里的 current 是状态计数，不是槽号，只作参考）")
-
-    if slot is None:
-        print("[!] 读不出 BootImageNum，为安全起见不继续。")
-        print("[!] 请先在设备上手动确认：strings /dev/mtd7 | grep BootImageNum")
-        return False
-
-    if slot == 0:
-        print("[✓] BootImageNum=0x00000000，没触发过自动切槽，直接往下走。")
-        return True
-
-    if slot != 1:
-        print(f"[!] BootImageNum=0x{slot:x} 不是预期的 0 或 1，为安全起见不继续。")
-        return False
-
-    # === 槽号是 1：必须先重置，否则重启还是进 B 槽原厂系统 ===
-    print("[!] BootImageNum=0x00000001：这台设备之前切过槽。")
-    print("[!] 不重置的话重启会进 B 槽（mtd6）的原厂系统，进不了过渡系统。")
-    print(f"[*] 用本工具自带的归零版 {SG_MTD7_FILE} 覆盖 mtd7 ...")
-    print(f"    （注意：不能用备份里的那份 —— 那份的 BootImageNum 也是 1，"
-          f"写回去等于没做）")
-
-    path = find_sg_file(SG_MTD7_FILE)
-    if not path:
-        print(f"[!] 找不到 {SG_MTD7_FILE}（应与本工具放在同一目录）。")
-        return False
-    size = os.path.getsize(path)
-    if size != SG_MTD7_SIZE:
-        print(f"[!] {SG_MTD7_FILE} 大小 {size} 不对，应为 {SG_MTD7_SIZE}。")
-        return False
-    expected_sha = _sha256sum(path)
-
-    tmpdir, local_copy = _sg_ascii_copy(path, "sg_mtd7.bin")
-    try:
-        with start_temp_server(serve_dir=tmpdir, recv_dir=tmpdir,
-                               local_ip=local_ip, allow_ip=NET.router_ip) as srv:
-            print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
-            ok, _ = probe_host_reachable(tn, local_ip, srv.port)
-            if not ok:
-                print("[!] 设备连不上这个地址，先不写 mtd7。")
-                firewall_help(srv.port, local_ip)
-                return False
-            _sg_download_to_device(tn, local_ip, srv.port, "sg_mtd7.bin",
-                                   SG_MTD7_REMOTE, size, timeout=180)
-    finally:
-        import shutil
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-    print("[*] 校验设备上的文件...")
-    ret = run_cmd(tn, f"sha256sum {SG_MTD7_REMOTE}", timeout=60)
-    m = re.search(r"\b([0-9a-f]{64})\b", ret)
-    if not m or m.group(1) != expected_sha:
-        print(f"[!] 设备上的文件校验失败（{m.group(1) if m else '无输出'}）")
-        print("[!] 未擦除、未写入任何分区。")
-        return False
-    print("[✓] 校验通过")
-
-    print(f"[*] flash_eraseall /dev/mtd{SG_MTD7_MTD} ...")
-    out = run_cmd(tn, f"flash_eraseall /dev/mtd{SG_MTD7_MTD}; echo ERASE_RC=$?",
-                  timeout=180)
-    if "ERASE_RC=0" not in out:
-        print(f"[!] 擦除失败：{out.strip()[-200:]}")
-        return False
-    print("[*] nandwrite 写入 ...")
-    out = run_cmd(tn, f"nandwrite -p /dev/mtd{SG_MTD7_MTD} {SG_MTD7_REMOTE}; "
-                      f"echo WRITE_RC=$?", timeout=300)
-    if "WRITE_RC=0" not in out:
-        print(f"[!] 写入失败：{out.strip()[-300:]}")
-        return False
-
-    # 回读整片 6 MiB 比对 SHA256：mtd7 只有前 120 字节是数据、其余全 0xFF，
-    # 而自带的 mtd7.bin 也是同样布局，所以整片内容应当逐字节一致。
-    print("[*] 回读 mtd7 校验（最多轮询 %d 秒）..." % FLASH_VERIFY_TIMEOUT)
-    deadline = time.time() + FLASH_VERIFY_TIMEOUT
-    attempt = 0
-    while True:
-        attempt += 1
-        run_cmd(tn, "sync", timeout=60)
-        out = run_cmd(tn, f"dd if=/dev/mtd{SG_MTD7_MTD} bs=4096 "
-                          f"count={SG_MTD7_SIZE // 4096} 2>/dev/null "
-                          f"| sha256sum", timeout=180)
-        m = re.search(r"\b([0-9a-f]{64})\b", out)
-        got = m.group(1) if m else None
-        print(f"    第 {attempt} 次回读: {got or '(无输出)'}")
-        if got == expected_sha:
-            print("[✓] mtd7 校验通过，启动槽标记已重置为 A 槽。")
-            break
-        if time.time() >= deadline:
-            print("[!] mtd7 回读与期望不符，已中止（未动 mtd3）。")
-            print("[!] 设备应该仍能正常启动到原厂系统，请把上面的输出反馈给作者。")
-            return False
-        time.sleep(FLASH_VERIFY_INTERVAL)
-
-    run_cmd(tn, f"rm -f {SG_MTD7_REMOTE}", timeout=30)
-    return True
-
-
-def sg_flash_transition(tn, local_ip):
-    """第 5 步：把过渡固件（initramfs）写进 A 槽 mtd3。
-
-    这是**只写一个分区**的操作：mtd3 是 A 槽 kernel0，B 槽 mtd6 的原厂内核
-    一个字节都不动。过渡系统跑在内存里，重启就没了，所以即使刷坏也能回原厂。
-    """
-    print("\n" + "-" * 56)
-    print(f"[*] 第 5 步：刷过渡系统到 mtd{SG_TRANSITION_MTD}（A 槽）")
-    print("-" * 56)
-
-    path = find_sg_file(SG_TRANSITION_FILE)
-    if not path:
-        print(f"[!] 找不到过渡固件 {SG_TRANSITION_FILE}")
-        print("[!] 请把它放到本工具同目录（教程里叫 sg350h_initramfs_ok.bin）。")
-        return False
-
-    size = os.path.getsize(path)
-    # 头 16 字节魔数：99 99 99 99 44 44 44 44 55 55 55 55 aa aa aa aa
-    with open(path, "rb") as fp:
-        magic = fp.read(16)
-    if magic != SG_TRANSITION_MAGIC:
-        print(f"[!] 文件头不是预期的过渡固件魔数（读到 {magic.hex(' ')}），"
-              f"拒绝写入。")
-        print("[!] 请确认放的是 sg350h_initramfs_ok.bin 那个文件。")
-        return False
-
-    part_size = MTD_SIZES.get(SG_TRANSITION_MTD)
-    if part_size and size > part_size:
-        print(f"[!] 过渡固件 {size} 字节 > mtd{SG_TRANSITION_MTD} 容量 {part_size}。")
-        return False
-
-    print(f"    文件: {os.path.basename(path)}（{size} 字节 / {size / 1048576:.2f} MiB）")
-    print(f"    目标: /dev/mtd{SG_TRANSITION_MTD}（A 槽 kernel0，"
-          f"{part_size} 字节）")
-    print(f"    B 槽 /dev/mtd{SG_TRANSITION_MTD + 3}（原厂内核）不会被改动。")
-
-    expected_sha = _sha256sum(path)
-    tmpdir, local_copy = _sg_ascii_copy(path, "sg_initramfs.bin")
-    try:
-        with start_temp_server(serve_dir=tmpdir, recv_dir=tmpdir,
-                               local_ip=local_ip, allow_ip=NET.router_ip) as srv:
-            print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
-            ok, _ = probe_host_reachable(tn, local_ip, srv.port)
-            if not ok:
-                print("[!] 设备连不上这个地址，先不写入。")
-                firewall_help(srv.port, local_ip)
-                return False
-            # /tmp 是 160 MiB 的 tmpfs，26 MiB 放得下；顺手报一下剩余空间
-            free = run_cmd(tn, "df -k /tmp | tail -n 1", timeout=30)
-            if free.strip():
-                print(f"    设备 /tmp: {free.strip()}")
-            _sg_download_to_device(tn, local_ip, srv.port, "sg_initramfs.bin",
-                                   SG_TRANSITION_REMOTE, size, timeout=600)
-    finally:
-        import shutil
-        shutil.rmtree(tmpdir, ignore_errors=True)
-
-    print("[*] 校验设备上的文件...")
-    ret = run_cmd(tn, f"sha256sum {SG_TRANSITION_REMOTE}", timeout=180)
-    m = re.search(r"\b([0-9a-f]{64})\b", ret)
-    if not m or m.group(1) != expected_sha:
-        print(f"[!] 设备上的文件校验失败（{m.group(1) if m else '无输出'}）")
-        print("[!] 未擦除、未写入任何分区。")
-        return False
-    print("[✓] 校验通过（传输过程没有损坏）")
-
-    print(f"[*] flash_eraseall /dev/mtd{SG_TRANSITION_MTD} ...（32 MiB，慢一点）")
-    out = run_cmd(tn, f"flash_eraseall /dev/mtd{SG_TRANSITION_MTD}; "
-                      f"echo ERASE_RC=$?", timeout=300)
-    if "ERASE_RC=0" not in out:
-        print(f"[!] 擦除失败：{out.strip()[-300:]}")
-        print("[!] mtd3 现在可能是空的：接 TTL 或重跑本工具即可，B 槽原厂还在。")
-        return False
-
-    print(f"[*] nandwrite -p /dev/mtd{SG_TRANSITION_MTD} ...（26 MiB，请勿断电）")
-    out = run_cmd(tn, f"nandwrite -p /dev/mtd{SG_TRANSITION_MTD} "
-                      f"{SG_TRANSITION_REMOTE}; echo WRITE_RC=$?", timeout=900)
-    if "WRITE_RC=0" not in out:
-        print(f"[!] 写入失败：{out.strip()[-300:]}")
-        print("[!] 接 TTL 或用 --mode flash 重跑；B 槽原厂内核仍在。")
-        return False
-    print("[✓] 写入完成")
-
-    # 回读校验：头 16 字节魔数 + 整段 SHA256（按整 4096 块读，再 head 截断）
-    print("[*] 回读 /dev/mtd%d 校验..." % SG_TRANSITION_MTD)
-    blocks = (size + 4095) // 4096
-    out = run_cmd(tn, f"dd if=/dev/mtd{SG_TRANSITION_MTD} bs=4096 "
-                      f"count={blocks} 2>/dev/null | head -c {size} | sha256sum",
-                  timeout=600)
-    m = re.search(r"\b([0-9a-f]{64})\b", out)
-    got = m.group(1) if m else None
-    if got != expected_sha:
-        print(f"[!] 回读校验失败：{got or '(无输出)'}")
-        print(f"[!] 期望: {expected_sha}")
-        print("[!] 请重跑本工具；仍然不行就接 TTL 恢复。B 槽原厂内核未被改动。")
-        return False
-    print("[✓] mtd3 回读校验通过")
-
-    # 教程里的最后一步：hexdump 看一眼开头，确认不是空分区
-    out = run_cmd(tn, f"hexdump -C -n 16 /dev/mtd{SG_TRANSITION_MTD}", timeout=60)
-    for line in out.strip().splitlines():
-        if re.search(r"[0-9a-f]{2}\s", line):
-            print(f"    {line.strip()}")
-
-    run_cmd(tn, f"rm -f {SG_TRANSITION_REMOTE}", timeout=30)
-    return True
-
-
-def sg_flash_flow(tn, local_ip):
-    """SG350H 刷机总流程：确认启动槽 → 刷过渡系统。
-
-    只碰 mtd7（必要时）和 mtd3；mtd1（boot/U-Boot）绝不触碰。
-
-    这里比教程多了一道**回滚保险**：教程的顺序是先重置 mtd7 再写 mtd3，
-    但那样一来「mtd7 已归零 A 槽、mtd3 却写坏」这个中间状态会让设备下次
-    优先从坏掉的 A 槽启动。所以做三件事：
-      1. 重置 mtd7 之前，先把原来的整片 mtd7 存到设备 /tmp；
-      2. 之后 mtd3 只要没写成功，就把原片 mtd7 写回去（启动槽标记回到
-         B 槽），设备立刻恢复成「还能进原厂系统」；
-      3. 全部成功后清掉临时文件。
-    """
-    # ---- 保护：先留一份原厂 mtd7，出问题好回滚 ----
-    orig_mtd7 = "/tmp/sg_mtd7_orig.bin"
-    orig_sha = None
-    slot, _head, _flag = _sg_read_boot_slot(tn)
-    if slot == 1:
-        print("\n[*] 先把原厂 mtd7 存到设备 /tmp（出问题用它回滚）...")
-        run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
-        run_cmd(tn, f"dd if=/dev/mtd{SG_MTD7_MTD} of={orig_mtd7} "
-                    f"bs=4096 count={SG_MTD7_SIZE // 4096} 2>/dev/null",
-                timeout=180)
-        cnt = _sg_file_size(tn, orig_mtd7)
-        if cnt != SG_MTD7_SIZE:
-            print(f"[!] 原厂 mtd7 备份失败（{cnt} 字节，应为 {SG_MTD7_SIZE}），"
-                  f"为安全起见不继续。")
-            print("[!] 未写入任何分区。")
-            return False
-        out = run_cmd(tn, f"sha256sum {orig_mtd7}", timeout=120)
-        m = re.search(r"\b([0-9a-f]{64})\b", out)
-        orig_sha = m.group(1) if m else None
-        print(f"[✓] 已留存原厂 mtd7（{cnt} 字节"
-              f"{'，sha256 ' + orig_sha if orig_sha else ''}）")
-
-    def _rollback_mtd7(why):
-        """把原厂 mtd7 写回去，让启动槽标记回到 B 槽。"""
-        if not orig_sha:
-            print("[!] 没有留存的原厂 mtd7，无法自动回滚启动槽标记。")
-            print(f"[!] 手动恢复：接 TTL，或用备份里的 mtd7_others.bin 写回 "
-                  f"/dev/mtd{SG_MTD7_MTD}。")
-            return False
-        print(f"\n[*] 回滚启动槽标记（原因：{why}）...")
-        out = run_cmd(tn, f"flash_eraseall /dev/mtd{SG_MTD7_MTD}; "
-                          f"echo ERASE_RC=$?", timeout=180)
-        if "ERASE_RC=0" not in out:
-            print(f"[!] 回滚擦除失败：{out.strip()[-200:]}")
-            return False
-        out = run_cmd(tn, f"nandwrite -p /dev/mtd{SG_MTD7_MTD} {orig_mtd7}; "
-                          f"echo WRITE_RC=$?", timeout=300)
-        if "WRITE_RC=0" not in out:
-            print(f"[!] 回滚写入失败：{out.strip()[-200:]}")
-            return False
-        run_cmd(tn, "sync", timeout=60)
-        out = run_cmd(tn, f"dd if=/dev/mtd{SG_MTD7_MTD} bs=4096 "
-                          f"count={SG_MTD7_SIZE // 4096} 2>/dev/null | sha256sum",
-                      timeout=180)
-        m = re.search(r"\b([0-9a-f]{64})\b", out)
-        if not m or m.group(1) != orig_sha:
-            print(f"[!] 回滚后校验不符（{m.group(1) if m else '无输出'}），"
-                  f"请接 TTL 处理。")
-            return False
-        print("[✓] 已回滚：启动槽标记恢复原状，设备应能进原厂系统。")
-        return True
-
-    if not sg_ensure_boot_slot(tn, local_ip):
-        print("\n[✗] 启动槽标记没处理好，已中止，未刷写 mtd3。")
-        run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
-        return False
-
-    if not sg_flash_transition(tn, local_ip):
-        print("\n[✗] 过渡系统刷写未完成。")
-        # 关键：mtd7 可能已经被归零成 A 槽，而 A 槽现在没写好 —— 必须回滚，
-        # 否则下次启动会优先从这张坏掉的 A 槽进，反而比不刷更糟。
-        rolled = _rollback_mtd7("mtd3 没写成功，A 槽不可用")
-        run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
-        if rolled:
-            print("[*] 设备已恢复成原厂启动状态，可以重跑本工具再试一次。")
-        return False
-
-    run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
-
-    print("\n" + "=" * 56)
-    print("[✓] 过渡系统已写入 A 槽（mtd3）。")
-    print("=" * 56)
-
-    # 直接 reboot 即可，不需要真断电。
-    # 为什么安全：这台设备是 ZTE 双启动分区（A 槽 mtd3 / B 槽 mtd6），
-    # 而且我们从头到尾没动过 U-Boot（mtd1）—— 出厂引导还在原处，
-    # 启动槽标记也已经指向 A 槽。reboot 只是复位，不擦任何分区。
-    print("\n[*] 重启设备进入过渡系统 ...")
-    print("    （双启动分区 + 原装 U-Boot 未动，重启是安全的；不需要拔电）")
-    try:
-        # sync 之后再 reboot：确保 nandwrite 写下去的内容已经落到闪存
-        run_cmd(tn, "sync", timeout=60)
-        tn.write(b"reboot\n")
-        time.sleep(1)
-    except Exception as e:  # noqa: BLE001
-        print(f"[!] 发送 reboot 失败（{e!r}），请手动重启设备。")
-
-    print("\n下一步（本工具不代做）：")
-    print("  1. 设备重启后过渡系统跑在内存里，等 1~2 分钟，")
-    print("     浏览器打开 http://192.168.1.1/")
-    print("  2. 在过渡系统里用 sysupgrade 刷正式固件：")
-    print("       ZWRT-Beta-1.4.0-immortalwrt-...-star_sg350h-squashfs-sysupgrade.bin")
-    print("     （这个文件刷到的是 B 槽区间，A 槽的过渡系统也会被正式系统取代）")
-    print("  3. 过渡系统重启后清空，下次还想进去得重新刷 mtd3。")
-    print("")
-    print("⚠️ 想回原厂：把启动槽标记再置回 1（或用备份的 mtd6 原厂分区），")
-    print("   本工具不代做；mtd1（U-Boot）从头到尾没被写过，别去动它。")
-    return True
-
-
-def find_stock2ubi(path=None):
-    """定位 an758x-stock2ubi 可执行文件，返回绝对路径；找不到返回 None。
-
-    查找顺序（同 find_resource 的思路：**工具目录优先**，方便用户自行替换）：
-      1. 显式 --stock2ubi-file 指定的路径（绝对路径直接用）
-      2. exe 所在目录（PyInstaller 打包后，二进制跟 exe 放一起）
-      3. 打包资源目录 sys._MEIPASS
-      4. 本模块所在目录（源码运行时就是项目根）
-      5. 当前工作目录
-    """
-    names = [path] if path else [STOCK2UBI_FILE]
+        return __import__(name)
+    except ImportError:
+        pass
+    import importlib.util
     roots = []
     if getattr(sys, "frozen", False):
         roots.append(os.path.dirname(os.path.abspath(sys.executable)))
@@ -3981,203 +2721,205 @@ def find_stock2ubi(path=None):
             roots.append(_mp)
     roots.append(os.path.dirname(os.path.abspath(__file__)))
     roots.append(os.getcwd())
-
-    for name in names:
-        if not name:
-            continue
-        if os.path.isabs(name):
-            if os.path.isfile(name):
-                return name
-            continue
-        for root in roots:
-            cand = os.path.join(root, name)
-            if os.path.isfile(cand):
-                return os.path.abspath(cand)
-    return None
-
-
-def check_nand_ecc_compat(tn, preloader_path=None, block=None, log=print):
-    """在设备上查闪存颗粒，并判断将要刷的 preloader 会不会因 ECC 不一致砖机。
-
-    返回 (chip, ok, msg)：
-        chip  —— 设备颗粒信息 dict，读不到时为 None
-        ok    —— False 表示应该拦下（block=True 时调用方要中止）
-        msg   —— 给用户看的中文说明
-
-    为什么要在刷之前查：Winbond W29N02KVSIAF 和 Toshiba TC58NVG1S3HTAI0
-    的几何参数完全一样，/proc/mtd 看不出区别；但 uboot-an758x v2026.07-3
-    起把前者 soc_ecc_ability 从 8 改成 4，与原厂整片按 8 bit 写入的
-    OOB 排布不兼容，刷完 BL2 读不出 fip 卷。详见 nandcheck.py 顶部注释。
-    """
-    if not NAND_CHECK_ENABLED:
-        return None, True, "已禁用闪存兼容性检查（NAND_CHECK_ENABLED=False）。"
-
-    try:
-        import nandcheck
-    except Exception as e:  # noqa: BLE001
-        # 检查器缺失不该阻断刷机流程（老版本 dist 里可能没有这个文件）
-        return None, True, f"无法加载 nandcheck.py（{e}），跳过闪存兼容性检查。"
-
-    chip = nandcheck.detect_nand_chip(
-        lambda cmd, t=30: run_cmd(tn, cmd, timeout=t), log=log)
-    if chip is None:
-        return None, True, (
-            "读不到闪存颗粒信息（dmesg 无探测记录、sysfs 也没有 mtd0），"
-            "无法做 ECC 兼容性检查。")
-
-    ok, msg = nandcheck.preloader_safe_for_chip(preloader_path, chip)
-    if block is None:
-        block = NAND_CHECK_BLOCK
-    if not ok and not block:
-        msg += "\n（NAND_CHECK_BLOCK=False，仅警告，继续执行。）"
-        ok = True
-    return chip, ok, msg
+    for root in roots:
+        cand = os.path.join(root, name + ".py")
+        if os.path.isfile(cand):
+            spec = importlib.util.spec_from_file_location(name, cand)
+            mod = importlib.util.module_from_spec(spec)
+            # machine_*.py 顶部有 `from machine_base import Machine`，而打包后的
+            # exe / GUI 里程序目录不一定在 sys.path 上 —— 不临时挂上去会
+            # ImportError: No module named 'machine_base'。挂的是程序自己的
+            # 目录，加载完就摘掉，不污染全局 import 行为。
+            added = root not in sys.path
+            if added:
+                sys.path.insert(0, root)
+            try:
+                spec.loader.exec_module(mod)
+            finally:
+                if added:
+                    try:
+                        sys.path.remove(root)
+                    except ValueError:
+                        pass
+            # 注册进 sys.modules：一来 machine_base 只会被真正加载一次（几个
+            # 机型子类共用同一个基类），二来重复调用不会重复执行模块体。
+            sys.modules.setdefault(name, mod)
+            return mod
+    raise ImportError("找不到 %s.py（应与程序放在一起）" % name)
 
 
-def run_stock2ubi(tn, local_ip, filepath, ignore_kernel=False,
-                  open_browser=True):
-    """上传 an758x-stock2ubi 到设备 /tmp、chmod +x、后台运行，等 3333 端口起来。
+def get_machine(family=None):
+    """取机型对象（懒加载 + 缓存）。没有对应子类时返回 None。"""
+    fam = family or PROFILE.family
+    entry = _MACHINE_MODULES.get(fam)
+    if entry is None:
+        return None
+    mach = _machine_cache.get(fam)
+    if mach is None:
+        mod_name, cls_name = entry
+        mod = _load_sibling(mod_name)
+        mach = getattr(mod, cls_name)(_FACADE)
+        _machine_cache[fam] = mach
+    return mach
 
-    这一步只负责「把工具送上去并跑起来」。真正刷 U-Boot 的动作在它自己的网页里
-    （http://设备IP:3333/）：先备份需要保留的分区，再上传对应机型的
-    preloader.bin（不要用 firstblock.bin，成砖率高）和 AN758x U-Boot 的
-    bl31-u-boot.fip，
-    重启后访问 http://192.168.0.1/ 继续安装。本工具不代劳那部分 ——
-    那是 pbs05/an758x-stock2ubi 的界面，由它自己实现最可靠。
 
-    设备侧是 aarch64 静态 ELF，不依赖固件里的库；启动时会检查内核 release
-    是否为 5.4.55（本机型正好是），--ignore-kernel-version 可跳过该检查。
-    """
-    fname = os.path.basename(filepath)
-    fdir = os.path.dirname(os.path.abspath(filepath)) or "."
-    size = os.path.getsize(filepath)
-    local_sha = _sha256sum(filepath)
-    print(f"[*] an758x-stock2ubi: {filepath}（{size} 字节）")
-    print(f"    SHA256 {local_sha}")
+# ---- 转发：通用（按当前机型分派）----------------------------------------
+# 这几个是三个家族共用的动作，具体实现可能被某个机型覆写（烽火就覆写了
+# model_reboot 和 ensure_model_mac），所以不带家族参数，按 PROFILE.family 走。
 
-    if not device_has_download(tn):
-        print("[!] 设备上既没有 curl 也没有 wget，无法把 an758x-stock2ubi 送上去。")
-        sys.exit(1)
+def _wait_after_reboot(*a, **kw):
+    return get_machine()._wait_after_reboot(*a, **kw)
 
-    # --- 0. 先杀掉可能还在跑的旧实例 ---
-    # 必须在**上传之前**杀：Linux 不允许覆盖正在运行的可执行文件，
-    # 否则 wget 报 `can't open '...': Text file busy`（实测踩过）。
-    # 之前 killall 放在 chmod 之后，用户重复点按钮就必然失败。
-    run_cmd(tn, "killall an758x-stock2ubi 2>/dev/null; echo KILLED", timeout=30)
-    if is_port_open(NET.router_ip, STOCK2UBI_PORT, timeout=2):
-        # 还没退干净：等它把 3333 让出来（最多 10 秒），否则新实例绑不上
-        print(f"[*] 旧实例仍在占用 {STOCK2UBI_PORT}，等待退出...")
-        deadline = time.time() + 10
-        while time.time() < deadline and is_port_open(
-                NET.router_ip, STOCK2UBI_PORT, timeout=2):
-            time.sleep(1)
 
-    # --- 1. 上传到 /tmp（curl 或 wget，见 device_download）---
-    # 下到 .new 再 mv：即使旧进程刚被 SIGTERM、还没完全退出，mv 只是改目录项，
-    # 不会碰旧 inode，所以不会被 Text file busy 拦住。
-    dl_tmp = STOCK2UBI_REMOTE + ".new"
-    with start_temp_server(serve_dir=fdir, recv_dir=".", local_ip=local_ip,
-                           allow_ip=NET.router_ip) as srv:
-        print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
-        ok, _ = probe_host_reachable(tn, local_ip, srv.port)
-        if not ok:
-            print("[!] 光猫连不上这个地址，先不上传 stock2ubi。")
-            firewall_help(srv.port, local_ip)
-            sys.exit(1)
-        url = f"http://{local_ip}:{srv.port}/{urllib_parse.quote(fname)}"
-        out = device_download(tn, url, dl_tmp, timeout=180)
-        if "DL_RC=0" not in (out or ""):
-            print(f"[!] an758x-stock2ubi 上传失败：{(out or '').strip()[-300:]}")
-            firewall_help(srv.port, local_ip,
-                          reason="上传 stock2ubi 时设备没连上来。")
-            sys.exit(1)
-    out = run_cmd(tn, f"mv -f {dl_tmp} {STOCK2UBI_REMOTE}; echo MV_RC=$?",
-                  timeout=30)
-    if "MV_RC=0" not in (out or ""):
-        print(f"[!] 无法把文件放到 {STOCK2UBI_REMOTE}：{(out or '').strip()[-300:]}")
-        sys.exit(1)
+def model_reboot(*a, **kw):
+    return get_machine().model_reboot(*a, **kw)
 
-    # --- 2. 校验大小与 SHA256（1MB 左右，传坏了要立刻发现）---
-    out = run_cmd(tn, f"ls -l {STOCK2UBI_REMOTE}; sha256sum {STOCK2UBI_REMOTE}",
-                  timeout=60)
-    print("   ", (out or "").strip().replace("\n", "\n    "))
-    m = re.search(r"\b([0-9a-f]{64})\b", out or "")
-    if not m or m.group(1) != local_sha:
-        print(f"[!] 上传校验失败：期望 {local_sha}，设备上得到 {m.group(1) if m else '(无输出)'}")
-        sys.exit(1)
-    print("[✓] 上传校验通过（SHA256 一致）")
 
-    # --- 3. 加执行权限 ---
-    run_cmd(tn, f"chmod +x {STOCK2UBI_REMOTE}", timeout=30)
+def ensure_model_mac(*a, **kw):
+    return get_machine().ensure_model_mac(*a, **kw)
 
-    # --- 4. 后台运行 ---
-    # 旧实例在第 0 步已经杀过了；这里不再重复 killall（刚 mv 上来的新文件
-    # 还没运行，杀了也没意义）。
-    args = ""
-    if ignore_kernel:
-        args += " --ignore-kernel-version"
-        print("[*] 已加 --ignore-kernel-version（跳过内核 release 5.4.55 检查）")
-    log = "/tmp/an758x-stock2ubi.log"
-    # nohup + 重定向 + </dev/null：telnet 断开时不给它发 SIGHUP，也不会因
-    # stdin 关闭而退出，所以工具能在会话结束后继续在后台跑。
-    launch = (f"nohup {STOCK2UBI_REMOTE}{args} "
-              f"--listen 0.0.0.0:{STOCK2UBI_PORT} >{log} 2>&1 </dev/null & "
-              f"echo S2U_PID=$!")
-    print(f"[*] 后台启动: {launch}")
-    out = run_cmd(tn, launch, timeout=30)
-    pid_m = re.search(r"S2U_PID=(\d+)", out or "")
-    print(f"[*] 进程 PID: {pid_m.group(1) if pid_m else '(未取到)'}")
 
-    # --- 5. 等 3333 端口起来 ---
-    print(f"[*] 等待 {STOCK2UBI_PORT} 端口就绪（最多 {STOCK2UBI_WAIT} 秒）...")
-    deadline = time.time() + STOCK2UBI_WAIT
-    ready = False
-    while time.time() < deadline:
-        if is_port_open(NET.router_ip, STOCK2UBI_PORT, timeout=3):
-            ready = True
-            break
-        time.sleep(2)
+def reboot_router(*a, **kw):
+    return get_machine().reboot_router(*a, **kw)
 
-    log_out = run_cmd(tn, f"tail -n 20 {log}", timeout=30) or ""
-    log_out = log_out.strip()
-    if log_out:
-        print("[*] an758x-stock2ubi 启动日志:")
-        for line in log_out.split("\n"):
-            print("    " + line)
 
-    if not ready:
-        print(f"[!] {STOCK2UBI_WAIT} 秒内 {STOCK2UBI_PORT} 端口未就绪。")
-        if "kernel" in log_out.lower() and "5.4.55" in log_out:
-            print("[!] 看起来是内核版本检查没过，可加 --stock2ubi-ignore-kernel 重试。")
-        print(f"[!] 也可以 telnet 上去手动看日志: tail -n 50 {log}")
-        sys.exit(1)
+def _maybe_build_factory_1m(*a, **kw):
+    return get_machine()._maybe_build_factory_1m(*a, **kw)
 
-    url = f"http://{NET.router_ip}:{STOCK2UBI_PORT}/"
-    print(f"\n[✓] an758x-stock2ubi 已在设备后台运行。")
-    print(f"    打开 {url} 继续（分区备份由本工具另外完成，不用在网页里点下载）：")
-    print(f"    ① 刷写 BL2      —— 上传 preloader.bin（不要用 firstblock.bin）")
-    print(f"       ⚠️ firstblock.bin 是整块 boot 区镜像，成功率低、很容易砖")
-    print(f"    ② 重建 UBI      —— 首次刷机必须先做，会清空 UBI 内数据")
-    print(f"       ⚠️ 重建完 UBI 就是空的：接着必须做完第 ④ 步刷 U-Boot，")
-    print(f"          否则第 ⑥ 步启动时 BL2 在 UBI 里找不到 fip 卷，起不来")
-    print(f"          （只重建不会弄死机器，补上 U-Boot 就能回来）")
-    print(f"    ③ 板级数据      —— 上传 backup_*/{FACTORY_1M_NAME}（1.0 MiB，非 mtd13）")
-    print(f"    ④ 刷写 U-Boot   —— 上传 bl31-u-boot.fip")
-    print(f"    ⑤ 刷写系统      —— 上传 QWRT / PONWRT 的 sysupgrade")
-    print(f"    ⑥ 启动系统      —— 首次约 1~3 分钟，别断电")
-    print(f"       ⚠️ 第 ④ 步没成功就点启动 = 起不来（可接 TTL 用 XMODEM 救）")
-    print(f"    重启后访问 http://192.168.0.1/ 继续安装（首次进入恢复页可能要约一分钟）。")
-    print(f"    {UBOOT_LAN_PORT_HINT}")
-    print(f"    项目地址: {STOCK2UBI_PROJECT_URL}")
-    print(f"    U-Boot 项目地址: {STOCK2UBI_UBOOT_URL}")
 
-    if open_browser:
-        try:
-            import webbrowser
-            opened = webbrowser.open(url)
-            print(f"[*] 已尝试用默认浏览器打开 {url}（{'成功' if opened else '未成功，请手动打开'}）")
-        except Exception as e:  # noqa: BLE001
-            print(f"[*] 自动打开浏览器失败（{e}），请手动打开 {url}")
+# ---- 转发：贝尔 XG-040G-MD ------------------------------------------------
+
+def web_base(*a, **kw):
+    return get_machine("bel").web_base(*a, **kw)
+
+
+def _web_get(*a, **kw):
+    return get_machine("bel")._web_get(*a, **kw)
+
+
+def _web_post(*a, **kw):
+    return get_machine("bel")._web_post(*a, **kw)
+
+
+def _web_login(*a, **kw):
+    return get_machine("bel")._web_login(*a, **kw)
+
+
+def _web_logout(*a, **kw):
+    return get_machine("bel")._web_logout(*a, **kw)
+
+
+def _telnet_state(*a, **kw):
+    return get_machine("bel")._telnet_state(*a, **kw)
+
+
+def _csrf_token(*a, **kw):
+    return get_machine("bel")._csrf_token(*a, **kw)
+
+
+def _web_login_with_retry(*a, **kw):
+    return get_machine("bel")._web_login_with_retry(*a, **kw)
+
+
+def enable_telnet_via_web(*a, **kw):
+    return get_machine("bel").enable_telnet_via_web(*a, **kw)
+
+
+def enable_ftp_via_web(*a, **kw):
+    return get_machine("bel").enable_ftp_via_web(*a, **kw)
+
+
+def flash_uboot(*a, **kw):
+    return get_machine("bel").flash_uboot(*a, **kw)
+
+
+def check_uboot_flash_allowed(*a, **kw):
+    return get_machine("bel").check_uboot_flash_allowed(*a, **kw)
+
+
+def verify_mtd_hash(*a, **kw):
+    return get_machine("bel").verify_mtd_hash(*a, **kw)
+
+
+def find_stock2ubi(*a, **kw):
+    return get_machine("bel").find_stock2ubi(*a, **kw)
+
+
+def run_stock2ubi(*a, **kw):
+    return get_machine("bel").run_stock2ubi(*a, **kw)
+
+
+def _backup_one_stock2ubi(*a, **kw):
+    return get_machine("bel")._backup_one_stock2ubi(*a, **kw)
+
+
+def _stock2ubi_ensure_running(*a, **kw):
+    return get_machine("bel")._stock2ubi_ensure_running(*a, **kw)
+
+
+def check_nand_ecc_compat(*a, **kw):
+    return get_machine("bel").check_nand_ecc_compat(*a, **kw)
+
+
+# ---- 转发：烽火 HG5585F --------------------------------------------------
+
+def enable_telnet_via_fhtool(*a, **kw):
+    return get_machine("fh").enable_telnet_via_fhtool(*a, **kw)
+
+
+def _find_factory_partition(*a, **kw):
+    return get_machine("fh")._find_factory_partition(*a, **kw)
+
+
+# ---- 转发：星网锐捷 SG350H ------------------------------------------------
+# 这些名字保持模块级可调用，因为 gui.py 与自检脚本都是 flash.xxx(...) 直接用。
+
+def enable_telnet_via_gch(*a, **kw):
+    return get_machine("sg350h").enable_telnet_via_gch(*a, **kw)
+
+
+def _load_sg_module(*a, **kw):
+    return get_machine("sg350h")._load_sg_module(*a, **kw)
+
+
+def _collect_sg_info(*a, **kw):
+    return get_machine("sg350h")._collect_sg_info(*a, **kw)
+
+
+def find_sg_file(*a, **kw):
+    return get_machine("sg350h").find_sg_file(*a, **kw)
+
+
+def _sg_ascii_copy(*a, **kw):
+    return get_machine("sg350h")._sg_ascii_copy(*a, **kw)
+
+
+def _sg_download_to_device(*a, **kw):
+    return get_machine("sg350h")._sg_download_to_device(*a, **kw)
+
+
+def _sg_file_size(*a, **kw):
+    return get_machine("sg350h")._sg_file_size(*a, **kw)
+
+
+def _sg_read_boot_slot(*a, **kw):
+    return get_machine("sg350h")._sg_read_boot_slot(*a, **kw)
+
+
+def _sg_parse_slot(*a, **kw):
+    return get_machine("sg350h")._sg_parse_slot(*a, **kw)
+
+
+def sg_ensure_boot_slot(*a, **kw):
+    return get_machine("sg350h").sg_ensure_boot_slot(*a, **kw)
+
+
+def sg_flash_transition(*a, **kw):
+    return get_machine("sg350h").sg_flash_transition(*a, **kw)
+
+
+def sg_flash_flow(*a, **kw):
+    return get_machine("sg350h").sg_flash_flow(*a, **kw)
 
 
 def _unique_backup_dir():

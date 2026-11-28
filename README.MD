@@ -1405,6 +1405,39 @@ su user_ftp                     → Password: 输入 j3ba73@8
 
 版本号的唯一来源是 `version.py`，**不要手改**，用发版脚本改。
 
+### 代码结构：机型动作在 `machine_*.py`
+
+三个机型的刷机 / 开服务动作**已经按机型分文件**，改某个机型只要读它对
+应的那个文件，不必在 `flash.py` 的几千行里翻：
+
+| 文件 | 内容 |
+| --- | --- |
+| `machine_base.py` | 抽象基类 `Machine`：等重启、重启分派、MAC 读回，以及几个默认空实现 |
+| `machine_bel.py` | 贝尔 XG-040G-MD / XG-140G-MD：`_web_*` 全家桶、刷 U-Boot、stock2ubi |
+| `machine_fh.py` | 烽火 HG5585F：fh_tool 开 Telnet、factory 1 MiB 镜像 |
+| `machine_sg350h.py` | 星网锐捷 SG350H：`.gch` 开 Telnet、mtd7 启动槽、mtd3 过渡系统 |
+| `flash.py` | 只剩命令行解析、`run_flow` 主流程、MTD 表和公共工具，以及一层**门面转发** |
+
+`flash.py` 用 `get_machine(family)` 懒加载对应子类，并把 `web_base()`、
+`sg_flash_flow()` 这些名字原样转发出去，所以外部（`gui.py`、`config.py`、
+`fhreport.py`、各个 `_check_*.py`）的调用方式一个字都不用改。
+
+改 `machine_*.py` 时有**三条硬规矩**，违反会静默出错（文件头的文档串里也写了）：
+
+1. **不要在子类里 `import flash`**。`gui.py` 是用 `spec_from_file_location`
+   单独加载 `flash.py` 的，`import flash` 会拿到另一份实例，配置就串了。
+2. 一切外部名字写 `self.f.XXX`，而且必须**调用时**取。别写
+   `rc = self.f.run_cmd` 这种局部别名 —— 门面每次访问都查 `flash` 的
+   `globals()`，别名会把那一刻的值固化，`config.py` 的
+   `flash.AUTO_ENABLE_TELNET = True` 和自检脚本的 monkey-patch 就都失效了。
+3. 兄弟方法也走 `self.f.other()`，不要写 `self.other()`。同样是为了让
+   打桩（`_check_*.py` 里的 `Patcher` 对 `flash` 模块 `setattr`）能打中。
+
+新增一个机型：写 `machine_<机型>.py`（继承 `Machine`，填 `KEY`/`FAMILY`/`NAME`），
+在 `flash.py` 的 `_MACHINE_MODULES` 里加一行，再把需要的名字转发出来；
+**同时**要在 `build_exe.spec` 的 `datas` 里加这个文件，否则打包后运行时会报
+「找不到 machine_xxx.py」（`gui.py --selftest` 会提前检出这个漏配）。
+
 ### 编译 Windows exe（Linux 上用 wine）
 
 ```bash

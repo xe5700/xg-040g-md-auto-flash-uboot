@@ -100,6 +100,14 @@ datas = [
     # 和 ttl_rescue.py 一样是**从磁盘**加载的（flash.py 里先试 import、失败就
     # 用 spec_from_file_location 找文件），所以必须作为数据文件打进来。
     ("sg350h_telnet.py", "."),
+    # machine_*.py 是各机型的刷机动作（贝尔/烽火/星网锐捷各一个类）。
+    # flash.py 的 get_machine() 用 _load_sibling() 从磁盘加载它们（理由同
+    # ttl_rescue.py：spec_from_file_location 拿不到 PYZ 里的模块）。
+    # 以后新增机型，这里也要同步加一行，否则运行时报「找不到 machine_xxx.py」。
+    ("machine_base.py", "."),
+    ("machine_bel.py", "."),
+    ("machine_fh.py", "."),
+    ("machine_sg350h.py", "."),
 ]
 # tcboot.bin 是可选的：存在就一起打包，作为「找不到外部文件」时的兜底
 if os.path.isfile("tcboot.bin"):
