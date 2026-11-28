@@ -796,14 +796,19 @@ python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
 00580000  5a 58 49 43 56 49 44 00 02 00 08 00   |ZXICVID.....|
 ```
 
-流程固定，每一步不过就停（**不会硬写**）：
+流程固定，每一步不过就停（**不会硬写**）。比教程多做了一道**回滚保险**：
+写 mtd7 之前先把原厂整片存到设备 `/tmp`，之后 mtd3 只要没写成功，就把原片
+写回去（启动槽标记回到 B 槽）—— 否则「mtd7 已归零 A 槽、A 槽却没写好」
+会让设备下次**优先从坏槽启动**，比不刷更糟。
 
 1. `strings /dev/mtd7 | grep BootImageNum` 读槽号；读不出、或者是 0/1
    之外的值 → 直接中止（不猜）。这版固件里 `/proc/csp/versionstates`
    不存在、`upgradetest` 被裁掉、`/tagparam/flag_type` 的 `current` 是
    状态计数（实测 `317`）而不是槽号——所以只认 mtd7 头部那行。
-2. 槽号是 `1` → 上传归零版 mtd7.bin → `flash_eraseall /dev/mtd7` →
-   `nandwrite -p /dev/mtd7` → 回读整片比对 SHA256（最多轮询 120 秒）
+2. 槽号是 `1` → 先 `dd` 原厂 mtd7 到 `/tmp/sg_mtd7_orig.bin` 并核对大小与
+   SHA256（拿不到就不继续）；再上传归零版 mtd7.bin → `flash_eraseall
+   /dev/mtd7` → `nandwrite -p /dev/mtd7` → 回读整片比对 SHA256
+   （最多轮询 120 秒）
 3. 过渡固件先在本机验：头 16 字节必须是
    `99 99 99 99 44 44 44 44 55 55 55 55 aa aa aa aa`，大小不超过 32 MiB
 4. 传到设备 `/tmp`（中文文件名先复制成 ASCII 名，省掉 URL 百分号编码），
@@ -811,7 +816,9 @@ python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
 5. `flash_eraseall /dev/mtd3` → `nandwrite -p /dev/mtd3` →
    `dd if=/dev/mtd3 | head -c <原文件大小> | sha256sum` 回读比对，
    最后按教程打一发 `hexdump -C -n 16 /dev/mtd3`
-6. `rm -f` 掉设备上的临时文件
+6. 若第 5 步任一处失败 → 把 `/tmp/sg_mtd7_orig.bin` 写回 mtd7（擦除 →
+   写入 → 回读比对），设备立刻恢复成「还能进原厂系统」
+7. 全部成功后才 `rm -f` 掉设备上的临时文件（两个刷机文件 + 原厂 mtd7 副本）
 
 刷完**必须真断电重启**（`reboot` 命令进不了过渡系统），然后在过渡系统里
 用 `sysupgrade` 刷正式固件
@@ -824,7 +831,8 @@ python3 flash.py --model sg350h --mode flash     # 会先自动备份，再刷 m
 ```
 
 命令行的 `--mode flash` 会真的写分区（有 `YES` 二次确认），脚本里批量用请加
-`--yes`。想只验证写入逻辑而不碰设备，用 `_check_sg_flash.py`（打桩，53 项）。
+`--yes`。想只验证写入逻辑而不碰设备，用 `_check_sg_flash.py`（打桩，65 项，
+含回滚路径）。
 
 **这版实现的范围**：只做教程的第 4、5 步（启动槽 + 过渡系统）。第 6 步之后
 （在过渡系统里 `sysupgrade` 刷正式固件）由用户在过渡系统里自己做，本工具

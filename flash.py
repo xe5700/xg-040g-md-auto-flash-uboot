@@ -3528,16 +3528,32 @@ def _sg_read_boot_slot(tn):
         m = re.search(r"BootImageNum=(0x[0-9a-fA-F]+|\d+)", out)
         if m:
             head = out.strip()
-            try:
-                slot = int(m.group(1), 0)
-            except ValueError:
-                slot = None
+            slot = _sg_parse_slot(m.group(1))
             flag = ""
             fout = run_cmd(tn, "cat /tagparam/flag_type 2>/dev/null", timeout=20)
             if fout.strip():
                 flag = fout.strip()
             return slot, head, flag
     return None, head, ""
+
+
+def _sg_parse_slot(raw):
+    """把 BootImageNum 的字面量解析成整数，解析不了返回 None。
+
+    不能直接用 int(raw, 0)：设备头部是 `0x00000001`，但某些固件版本会打成
+    不带 0x 的 `00000001`，而 Python 3 里 `int("00000001", 0)` 会抛
+    ValueError（前导零的十进制被当作非法八进制字面量）。宁可自己剥掉，
+    也不要把「读得到但解析炸了」变成一次莫名其妙的失败。
+    """
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        if s.lower().startswith("0x"):
+            return int(s, 16)
+        return int(s.lstrip("0") or "0", 10)
+    except ValueError:
+        return None
 
 
 def sg_ensure_boot_slot(tn, local_ip):
@@ -3762,13 +3778,83 @@ def sg_flash_flow(tn, local_ip):
     """SG350H 刷机总流程：确认启动槽 → 刷过渡系统。
 
     只碰 mtd7（必要时）和 mtd3；mtd1（boot/U-Boot）绝不触碰。
+
+    这里比教程多了一道**回滚保险**：教程的顺序是先重置 mtd7 再写 mtd3，
+    但那样一来「mtd7 已归零 A 槽、mtd3 却写坏」这个中间状态会让设备下次
+    优先从坏掉的 A 槽启动。所以做三件事：
+      1. 重置 mtd7 之前，先把原来的整片 mtd7 存到设备 /tmp；
+      2. 之后 mtd3 只要没写成功，就把原片 mtd7 写回去（启动槽标记回到
+         B 槽），设备立刻恢复成「还能进原厂系统」；
+      3. 全部成功后清掉临时文件。
     """
+    # ---- 保护：先留一份原厂 mtd7，出问题好回滚 ----
+    orig_mtd7 = "/tmp/sg_mtd7_orig.bin"
+    orig_sha = None
+    slot, _head, _flag = _sg_read_boot_slot(tn)
+    if slot == 1:
+        print("\n[*] 先把原厂 mtd7 存到设备 /tmp（出问题用它回滚）...")
+        run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
+        run_cmd(tn, f"dd if=/dev/mtd{SG_MTD7_MTD} of={orig_mtd7} "
+                    f"bs=4096 count={SG_MTD7_SIZE // 4096} 2>/dev/null",
+                timeout=180)
+        cnt = _sg_file_size(tn, orig_mtd7)
+        if cnt != SG_MTD7_SIZE:
+            print(f"[!] 原厂 mtd7 备份失败（{cnt} 字节，应为 {SG_MTD7_SIZE}），"
+                  f"为安全起见不继续。")
+            print("[!] 未写入任何分区。")
+            return False
+        out = run_cmd(tn, f"sha256sum {orig_mtd7}", timeout=120)
+        m = re.search(r"\b([0-9a-f]{64})\b", out)
+        orig_sha = m.group(1) if m else None
+        print(f"[✓] 已留存原厂 mtd7（{cnt} 字节"
+              f"{'，sha256 ' + orig_sha if orig_sha else ''}）")
+
+    def _rollback_mtd7(why):
+        """把原厂 mtd7 写回去，让启动槽标记回到 B 槽。"""
+        if not orig_sha:
+            print("[!] 没有留存的原厂 mtd7，无法自动回滚启动槽标记。")
+            print(f"[!] 手动恢复：接 TTL，或用备份里的 mtd7_others.bin 写回 "
+                  f"/dev/mtd{SG_MTD7_MTD}。")
+            return False
+        print(f"\n[*] 回滚启动槽标记（原因：{why}）...")
+        out = run_cmd(tn, f"flash_eraseall /dev/mtd{SG_MTD7_MTD}; "
+                          f"echo ERASE_RC=$?", timeout=180)
+        if "ERASE_RC=0" not in out:
+            print(f"[!] 回滚擦除失败：{out.strip()[-200:]}")
+            return False
+        out = run_cmd(tn, f"nandwrite -p /dev/mtd{SG_MTD7_MTD} {orig_mtd7}; "
+                          f"echo WRITE_RC=$?", timeout=300)
+        if "WRITE_RC=0" not in out:
+            print(f"[!] 回滚写入失败：{out.strip()[-200:]}")
+            return False
+        run_cmd(tn, "sync", timeout=60)
+        out = run_cmd(tn, f"dd if=/dev/mtd{SG_MTD7_MTD} bs=4096 "
+                          f"count={SG_MTD7_SIZE // 4096} 2>/dev/null | sha256sum",
+                      timeout=180)
+        m = re.search(r"\b([0-9a-f]{64})\b", out)
+        if not m or m.group(1) != orig_sha:
+            print(f"[!] 回滚后校验不符（{m.group(1) if m else '无输出'}），"
+                  f"请接 TTL 处理。")
+            return False
+        print("[✓] 已回滚：启动槽标记恢复原状，设备应能进原厂系统。")
+        return True
+
     if not sg_ensure_boot_slot(tn, local_ip):
         print("\n[✗] 启动槽标记没处理好，已中止，未刷写 mtd3。")
+        run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
         return False
+
     if not sg_flash_transition(tn, local_ip):
         print("\n[✗] 过渡系统刷写未完成。")
+        # 关键：mtd7 可能已经被归零成 A 槽，而 A 槽现在没写好 —— 必须回滚，
+        # 否则下次启动会优先从这张坏掉的 A 槽进，反而比不刷更糟。
+        rolled = _rollback_mtd7("mtd3 没写成功，A 槽不可用")
+        run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
+        if rolled:
+            print("[*] 设备已恢复成原厂启动状态，可以重跑本工具再试一次。")
         return False
+
+    run_cmd(tn, f"rm -f {orig_mtd7}", timeout=30)
 
     print("\n" + "=" * 56)
     print("[✓] 过渡系统已写入 A 槽（mtd3）。")
