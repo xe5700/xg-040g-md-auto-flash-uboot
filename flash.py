@@ -905,7 +905,7 @@ def enable_telnet_via_gch(host=None, telnet_pwd=None, web_user=None,
     取不到 sg350h_telnet.py 时直接退出 —— 它和 flash.py 一样是运行时用
     importlib 从程序目录加载的，打包漏带会报 ModuleNotFoundError。
     """
-    if is_port_open(NET.router_ip, NET.telnet_port):
+    if _telnet_probe_open():
         print(f"[✓] 检测到 Telnet 已开启（{NET.router_ip}:{NET.telnet_port}），跳过开启步骤。")
         return
 
@@ -934,6 +934,10 @@ def enable_telnet_via_gch(host=None, telnet_pwd=None, web_user=None,
         sys.exit(1)
     print(f"[✓] Telnet 已开启（{host}:{NET.telnet_port}，账号 {sg.TELNET_USER} / 密码 {pwd}）")
     print("    注意：设备重启后 telnet 会自动关闭，刷机前要重新跑一次。")
+    # 端口状态刚变过，缓存里那个「之前是关闭」已经过时；但也不能马上再探
+    # 一次（那会把紧接着的登录连接挤进限流窗口）。直接把时间戳归零即可：
+    # 下一次 _telnet_probe_open() 会重新真探，而且不会触发冷却等待。
+    _TELNET_PROBE["at"] = 0.0
 
 
 def _load_sg_module():
@@ -1360,6 +1364,13 @@ def _whoami(tn, timeout=10):
             return line
     return None
 
+# 23 端口探针缓存。设备的 telnetd 把「connect 后立刻 close」也算一次连接，
+# 而我们自己的探针紧挨着登录连接时会把登录挤进限流窗口 —— 表现就是
+# 「每次都要连两次才成功」。所以探过之后短时间内不再重复探（见
+# _telnet_probe_open）。dict 是为了能原地改值，不用 global。
+_TELNET_PROBE = {"open": None, "at": 0.0}
+
+
 def telnet_connect(retries=6, backoff=30):
     """连接 telnetd 并等到出现 Login: 提示；失败返回 None（不直接退出）。
 
@@ -1372,10 +1383,24 @@ def telnet_connect(retries=6, backoff=30):
     这不是 300 秒认证锁定（那个会明确提示 forbidden），而是连接频率限制，
     每次失败重试都会重新计时，必须安静等待数分钟才会恢复。
 
-    所以这里每轮重试之间退避 backoff 秒，耐心等 banner 出现。
+    **为什么「每次操作都要连两次才成功」（v2.4.6 修的）**：
+      根因不是随机抖动，而是调用方在真正登录之前先用 `is_port_open()` 探了
+      一次 23 端口 —— 那个探针只做 TCP 握手、立刻 close，设备端同样算作
+      「一次连接」。它紧接着我们的登录连接，于是登录连接正好撞在限流窗口里
+      被立刻切断；等 backoff 秒后再连（第二次）才拿到 Login:。
+      所以修法有两层：
+        ① `_telnet_probe_open()` 把探针结果缓存起来，短时间内不重复探；
+        ② 本函数遇到「连上后几秒内就被 EOF」这种**限流特征**时，先做几次
+           **短退避快速重试**（1~2 秒），而不是一上来就睡 backoff 秒 ——
+           限流窗口通常只有一两秒，短重试往往第二次就成功。
+           真撞上长封锁（多次短重试都失败）才退回 backoff 长等。
     """
     last = ""
+    quick = 0          # 已用掉的短退避次数
+    quick_max = 4      # 短退避最多试几次（约 1+1.5+2+2.5 秒）
+    _telnet_probe_cooldown()
     for i in range(retries):
+        t0 = time.time()
         try:
             tn = telnetlib.Telnet(NET.router_ip, timeout=10)
         except Exception as e:
@@ -1386,16 +1411,66 @@ def telnet_connect(retries=6, backoff=30):
         hit, text = expect_any(tn, ["Login:"], timeout=10)
         if hit == "Login:":
             return tn
+        elapsed = time.time() - t0
         last = f"未收到 Login: 提示（收到 {text.strip()[:120]!r}）"
         try:
             tn.close()
         except Exception:
             pass
+        # 「连上后极短时间内被对端关闭」是限流窗口的特征，不是服务没起来。
+        # 这时短睡一下就能过，没必要一上来就等 backoff 秒。
+        if hit == "closed" and elapsed < 3.0 and quick < quick_max:
+            quick += 1
+            nap = 1.0 + 0.5 * (quick - 1)
+            print(f"[*] 连接被设备立刻关闭（限流窗口），{nap:.1f} 秒后快速重连 "
+                  f"({quick}/{quick_max}) ...")
+            time.sleep(nap)
+            continue
         print(f"[!] {last}，{backoff} 秒后重试 {i + 1}/{retries} ...")
         time.sleep(backoff)
     print(f"[!] 无法与 telnetd 交互：{last}")
     print("[!] 该光猫对 telnet 有静默限流，连续快速重试只会延长封锁时间。")
     return None
+
+def _telnet_probe_open(max_age=90.0):
+    """判断 23 端口是否已在监听，但**不重复打扰设备**。
+
+    为什么需要它：`is_port_open()` 每次都会真的 connect + close，设备端把
+    这算作一次 telnet 连接。探针紧挨着真正的登录连接时，会把登录连接挤进
+    限流窗口，表现为「每次都要连两次才成功」（见 telnet_connect 的说明）。
+
+    所以探完就把结果缓存 max_age 秒：同一轮流程里「开启 Telnet」那段刚探过
+    「已开启」，紧接着的 telnet_login() 就不必再探一次。
+    """
+    now = time.time()
+    if (_TELNET_PROBE["open"] is not None
+            and now - _TELNET_PROBE["at"] < max_age):
+        return _TELNET_PROBE["open"]
+    val = is_port_open(NET.router_ip, NET.telnet_port)
+    _TELNET_PROBE["open"] = val
+    _TELNET_PROBE["at"] = time.time()
+    # 刚探过就把时间戳记下来：telnet_connect() 会据此让出冷却时间，
+    # 避免登录连接紧贴在探针后面撞进限流窗口。
+    return val
+
+def _telnet_probe_cooldown(seconds=2.0):
+    """如果刚探过端口，就等到探针的冷却时间结束。
+
+    设备把「connect 后立刻 close」也算一次连接，探针后紧接着登录会被限流
+    立刻切断。这里只在「刚刚探过」时补一点点等待，已经等够就立即返回
+    （不会给正常流程增加任何延迟）。
+    """
+    at = _TELNET_PROBE["at"]
+    if not at:
+        return
+    left = seconds - (time.time() - at)
+    if left > 0:
+        time.sleep(left)
+
+def _telnet_probe_forget():
+    """丢弃端口探针缓存（状态刚变过，缓存不再可信时调用）。"""
+    _TELNET_PROBE["open"] = None
+    _TELNET_PROBE["at"] = 0.0
 
 def detect_telnet_username():
     """从网页登录页读出该机型实际的 telnet 账号。
@@ -3859,13 +3934,28 @@ def sg_flash_flow(tn, local_ip):
     print("\n" + "=" * 56)
     print("[✓] 过渡系统已写入 A 槽（mtd3）。")
     print("=" * 56)
-    print("下一步（手动操作，本工具不代做）：")
-    print("  1. 断电重启这台光猫（必须真断电，reboot 命令进不了过渡系统）。")
-    print("  2. 过渡系统跑在内存里，启动后等 1~2 分钟，浏览器打开 http://192.168.1.1/")
-    print("  3. 在过渡系统里用 sysupgrade 刷正式固件：")
+
+    # 直接 reboot 即可，不需要真断电。
+    # 为什么安全：这台设备是 ZTE 双启动分区（A 槽 mtd3 / B 槽 mtd6），
+    # 而且我们从头到尾没动过 U-Boot（mtd1）—— 出厂引导还在原处，
+    # 启动槽标记也已经指向 A 槽。reboot 只是复位，不擦任何分区。
+    print("\n[*] 重启设备进入过渡系统 ...")
+    print("    （双启动分区 + 原装 U-Boot 未动，重启是安全的；不需要拔电）")
+    try:
+        # sync 之后再 reboot：确保 nandwrite 写下去的内容已经落到闪存
+        run_cmd(tn, "sync", timeout=60)
+        tn.write(b"reboot\n")
+        time.sleep(1)
+    except Exception as e:  # noqa: BLE001
+        print(f"[!] 发送 reboot 失败（{e!r}），请手动重启设备。")
+
+    print("\n下一步（本工具不代做）：")
+    print("  1. 设备重启后过渡系统跑在内存里，等 1~2 分钟，")
+    print("     浏览器打开 http://192.168.1.1/")
+    print("  2. 在过渡系统里用 sysupgrade 刷正式固件：")
     print("       ZWRT-Beta-1.4.0-immortalwrt-...-star_sg350h-squashfs-sysupgrade.bin")
     print("     （这个文件刷到的是 B 槽区间，A 槽的过渡系统也会被正式系统取代）")
-    print("  4. 过渡系统重启后清空，下次还想进去得重新刷 mtd3。")
+    print("  3. 过渡系统重启后清空，下次还想进去得重新刷 mtd3。")
     print("")
     print("⚠️ 想回原厂：把启动槽标记再置回 1（或用备份的 mtd6 原厂分区），")
     print("   本工具不代做；mtd1（U-Boot）从头到尾没被写过，别去动它。")
