@@ -919,16 +919,16 @@ class App:
 
     # ---------- 星网锐捷 SG350H tab ----------
     def _build_sg_tab(self, outer):
-        """星网锐捷 SG350H（移动智能网关）：开 Telnet + 备份全部分区。
+        """星网锐捷 SG350H（移动智能网关）：开 Telnet + 备份 + 刷过渡系统。
 
         为什么单独一个 tab 而不是并进贝尔/烽火：这套网页的协议完全不同
         —— .gch 配置页 + AES 加密表单 + 两个 session_token，跟贝尔一个
         GET 就开 telnet、烽火走 fh_tool RPC 都不是一回事。表单也只有
         四个输入框，塞进别人 tab 里既挤又容易填错。
 
-        这一页刻意**不放**刷机区：SG350H 的刷写通道（mtd3 initramfs +
-        mtd7 启动槽重置 + nandwrite）还没实现，放了按钮点下去必然失败，
-        比没有按钮更糟（用户会以为是自己操作错了）。
+        这一页包含三件事：开 Telnet、备份全部分区、刷过渡系统（mtd3）。
+        刷机区默认锁死（刻意的：勾选「我了解风险」才解锁按钮），因为它是
+        本工具里唯一会写 SG350H 分区的动作。只写 mtd7（必要时）和 mtd3。
         """
         self._tip_bar(
             outer,
@@ -993,7 +993,7 @@ class App:
             "备份会把 15 个分区全部读出来（合计 512 MiB，其中 mtd0 是 256 MiB 整片镜像）。"
             "每个分区独立校验大小与 SHA256，并写进 device.json；下次遇到同一台设备"
             "（SN 相同）会自动跳过，除非点「强制重新备份」。\n"
-            "本流程只读 /dev/mtd*，不写任何分区。刷机功能尚未适配。",
+            "本流程只读 /dev/mtd*，不写任何分区。刷机是下面那一区，默认锁着。",
             kind="info")
         info.pack(fill="x", pady=(6, 0))
 
@@ -1022,13 +1022,130 @@ class App:
                  "4. 逐个分区 dd if=/dev/mtdN | curl -T - 上传到本机（流式，不落设备磁盘）\n"
                  "5. 每个分区比对大小、算 SHA256，任何一项不符立刻中止\n"
                  "6. 从网页状态页读型号/SN/版本，连同文件清单写进 backup_*/device.json"
+        ).pack(anchor="w", pady=(0, 2))
+
+        # ---- 刷机区（危险，默认锁死）----
+        flashbox = ttk.LabelFrame(
+            outer, text="刷过渡系统（危险 · 会写入设备分区）", padding=8)
+        flashbox.pack(fill="x", pady=(10, 0))
+
+        ttk.Label(
+            flashbox, justify="left", wraplength=940,
+            text="这一步刷的是**过渡系统（initramfs）**，不是最终固件：它跑在内存里，"
+                 "重启就没了，作用是先拿到一个能 sysupgrade 的环境。\n"
+                 "只写两个分区：mtd7（others，仅当启动槽标记是 B 槽时写回归零版）"
+                 "和 mtd3（A 槽 kernel0）。mtd1（boot/U-Boot）从头到尾不会被写，"
+                 "B 槽 mtd6 的原厂内核也不会动。"
         ).pack(anchor="w")
+
+        self.sg_allow_flash = tk.BooleanVar(value=False)
+        self.sg_flash_check = ttk.Checkbutton(
+            flashbox, text="我了解风险，启用刷机功能",
+            variable=self.sg_allow_flash,
+            command=self.on_toggle_sg_flash)
+        self.sg_flash_check.pack(anchor="w", pady=(8, 0))
+
+        frow = ttk.Frame(flashbox)
+        frow.pack(fill="x", pady=(6, 0))
+        self.btn_sg_flash = ttk.Button(
+            frow, text="③ 刷过渡系统到 mtd3", width=22, state="disabled",
+            command=self.on_sg_flash)
+        self.btn_sg_flash.pack(side="left")
+        ttk.Label(
+            frow, foreground="#666",
+            text="需要 mtd7.bin 与 sg350h过渡固件.itb.bin 放在程序同目录"
+        ).pack(side="left", padx=(10, 0))
+
+        self._note_box(
+            flashbox,
+            "开始前会自己核对：① mtd7 头部的 BootImageNum（0=A 槽直接往下走，"
+            "1=先写回归零版 mtd7.bin，读不出或异常值一律中止）；"
+            "② 过渡固件头 16 字节魔数与 SHA256；③ 传到设备后本地/远端哈希一致；"
+            "④ 写完回读整段 SHA256 校验。任何一步不符就停，不会硬写。\n"
+            "刷完必须**真断电重启**（reboot 命令进不了过渡系统），然后在过渡系统里"
+            "用 sysupgrade 刷正式固件。过渡系统重启后清空，想再进去得重刷一次。",
+            kind="warn").pack(fill="x", pady=(8, 0))
 
         ttk.Label(
             outer, foreground="#a50e0e", justify="left", wraplength=940,
             text="⚠️ 恢复出厂是物理操作：脚本只能等网页就绪，按 reset 键这一步"
                  "必须你自己做。指示灯没闪够 3 次就松手，密码可能还是旧的。"
         ).pack(anchor="w", pady=(8, 0))
+
+    def on_toggle_sg_flash(self):
+        """SG350H 刷机闸：勾选才解锁按钮。"""
+        if getattr(self, "btn_sg_flash", None) is None:
+            return
+        self.btn_sg_flash.configure(
+            state="normal" if self.sg_allow_flash.get() else "disabled")
+
+    def on_sg_flash(self):
+        """点「刷过渡系统」：先做本机预检，再弹确认框，最后走 _run_flash。"""
+        if not self.sg_allow_flash.get():
+            messagebox.showwarning(
+                "刷机功能未启用", "请先勾选「我了解风险，启用刷机功能」。")
+            return
+        flash = self._prepare()
+        if flash is None:
+            return
+
+        # 本机预检：文件不在/大小不对就别让用户白等一次登录
+        problems = []
+        try:
+            trans = flash.find_sg_file(flash.SG_TRANSITION_FILE)
+            mtd7 = flash.find_sg_file(flash.SG_MTD7_FILE)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("预检失败", f"读取刷机文件时出错：{e}")
+            return
+        if not trans:
+            problems.append(f"找不到过渡固件 {flash.SG_TRANSITION_FILE}")
+        else:
+            size = os.path.getsize(trans)
+            with open(trans, "rb") as fp:
+                magic = fp.read(16)
+            if magic != flash.SG_TRANSITION_MAGIC:
+                problems.append("过渡固件的文件头不对（不是 sg350h_initramfs_ok.bin？）")
+            if size > 32 * 1024 * 1024:
+                problems.append(f"过渡固件 {size} 字节超过 mtd3 的 32 MiB")
+        if not mtd7:
+            problems.append(
+                f"找不到 {flash.SG_MTD7_FILE}（启动槽标记归零时要用）")
+        elif os.path.getsize(mtd7) != flash.SG_MTD7_SIZE:
+            problems.append(f"{flash.SG_MTD7_FILE} 大小不对")
+        if problems:
+            messagebox.showerror(
+                "缺少刷机文件",
+                "先把这些文件放到程序同目录：\n\n  · " + "\n  · ".join(problems))
+            return
+
+        extra = ("\n（telnet 会自动开启，备份会在刷机前自动跑一遍）")
+        if not messagebox.askyesno(
+                "确认刷写过渡系统",
+                "即将写入这台 SG350H 的分区：\n\n"
+                "  · mtd7（others）：仅当启动槽标记是 B 槽时写回归零版\n"
+                "  · mtd3（A 槽 kernel0）：写入过渡系统 initramfs\n\n"
+                "mtd1（boot/U-Boot）不会被写，B 槽原厂内核也不会动。\n"
+                "写入后必须真断电重启才能进过渡系统。\n"
+                "中途断电可能让 mtd3 变成空分区（可重刷，B 槽原厂仍在）。"
+                + extra + "\n\n仍要继续吗？"):
+            return
+
+        serial = self._serial_args()
+        if serial is None:
+            return
+        args = {"mode": "flash",
+                "enable_telnet": True,
+                "enable_ftp": False,
+                "yes": True,
+                "reboot": False,
+                "force_backup": False,
+                "sg_wan": False,
+                "sg_dry_run": False}
+        args.update(serial)
+        self.log_line(
+            f"\n{'=' * 56}\n[!] 开始刷写过渡系统到 mtd3"
+            f"（机型：{self.model.short}）\n{'=' * 56}\n")
+        self._run_flash(flash, args)
 
     def run_sg_mode(self, mode):
         """星网锐捷 SG350H 的操作入口。"""

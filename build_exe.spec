@@ -117,6 +117,16 @@ for _icon in ("icon.png", "icon.ico"):
     if os.path.isfile(_icon):
         datas.append((_icon, "."))
 
+# 星网锐捷 SG350H 刷过渡系统要用的两个文件。存在才打进去（当兜底），
+# 用户也可以直接替换 exe 同目录的那份 —— find_sg_file 优先看 exe 目录。
+# 为什么进 datas 而不是走 GitHub Release 下载：mtd7.bin 是**归零版**启动槽头，
+# 上游没有这个文件（是设备自己备份出来再手工改的），没地方去拉。
+# 注意 exe 体积：过渡固件 26 MiB，加上去 exe 会到 40 MiB 左右。
+# CI 只校验「不能太小」（<18000000 判失败），没有上限，所以没问题。
+for _sg in ("mtd7.bin", "sg350h过渡固件.itb.bin"):
+    if os.path.isfile(_sg):
+        datas.append((_sg, "."))
+
 # flash.py 动态加载 → 它内部的 import 必须手工声明。
 # 下面这些是 flash.py 实际用到的模块（stdlib 里 PyInstaller 不一定全收）。
 FLASH_HIDDEN = [

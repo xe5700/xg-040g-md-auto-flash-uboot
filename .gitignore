@@ -85,3 +85,15 @@ _out/
 # 用户自己下到本地的固件（preloader / firstblock / bl31-u-boot.fip），
 # 含华邦专用的临时版本 —— 体积大、有版权，不进版本库
 uboot-bin/
+
+# 星网锐捷 SG350H 的过渡固件（ImmortalWrt initramfs，27 MB）。
+# 它自己已经是压缩过的镜像（再 gzip 只小 0.2%），进仓库等于塞 27 MB 死重量。
+# 所以**不入库**：本机放着给 package_release.py 打包用；CI 跑的时候没有这个
+# 文件，产出的 zip 里就不会带（package_release.py 会明确提示），
+# 用户要刷 SG350H 时把自己那份丢到 exe 同目录即可（find_sg_file 优先看那里）。
+# 反过来 mtd7.bin 是入库的 —— 6 MiB 里 99.9% 是 0xFF，git 压完只有 6 KB，
+# 而且上游根本没这个文件（是设备备份头改出来的归零版），不带上就没人有。
+sg350h过渡固件.itb.bin
+
+# 同理，用户自己 sysupgrade 的正式固件也不入库
+ZWRT-Beta-*-star_sg350h-squashfs-sysupgrade.bin

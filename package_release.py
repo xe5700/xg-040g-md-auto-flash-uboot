@@ -7,7 +7,8 @@
 
 产出（都在 dist 目录下）：
   1. dist/xe-pon-flash-toolkit-v<版本>.zip
-     解压即用的完整包：exe + tcboot.bin + an758x-stock2ubi + uboot-bin/。
+     解压即用的完整包：exe + tcboot.bin + an758x-stock2ubi + uboot-bin/
+     + 星网锐捷 SG350H 的 mtd7.bin 与过渡固件（存在才带，见 SG_FILES）。
      uboot-bin/ 是 uboot_release.py 下好的 U-Boot 合集（修改版 / 官方版 /
      loong1996 三个子目录），界面的「自动查找」就在 exe 同级的这个目录里找
      FIP，所以跟着 zip 一起发，用户不用自己再去上游 Release 里翻。
@@ -56,6 +57,15 @@ STOCK2UBI_LOCAL = "an758x-stock2ubi"
 # 找 FIP 的，解压即用才不用用户自己再去 GitHub Release 里翻 —— 翻错一份、
 # 尤其是华邦机型拿错了引导，就是一次变砖。
 UBOOT_DIR = "uboot-bin"
+
+# 星网锐捷 SG350H 刷过渡系统要用的两个文件（见 flash.py 的 find_sg_file）。
+# 为什么必须发：工具只负责把这两个文件传到设备上，不负责生成它们 ——
+# 过渡固件是上游 ImmortalWrt 编出来的，mtd7.bin 是**归零版**启动槽头
+# （设备自己备份出来的那份 BootImageNum=1，刷回去会直接进 B 槽原厂系统）。
+# 少一个，界面上「③ 刷过渡系统到 mtd3」就点不动，所以跟着 zip 一起发。
+# 注意：只有这两个。sysupgrade 的正式固件不在这里 —— 那一步在过渡系统里
+# 由用户自己刷，本工具不代做。
+SG_FILES = ("mtd7.bin", "sg350h过渡固件.itb.bin")
 
 RELEASE_DIR = "release"
 
@@ -197,6 +207,9 @@ def main(argv):
 
     stock2ubi = fetch_stock2ubi(dist)
     uboots = collect_uboot()
+    # SG350H 的两个刷机文件是可选的：拿不到就跳过（别让贝尔/烽火用户发版挂掉），
+    # 但要在日志里明说，省得有人以为发了完整包。
+    sg_files = [f for f in SG_FILES if os.path.isfile(f)]
 
     # 本地用的完整包：解压即用，文件名带版本号
     zip_name = "%s-v%s.zip" % (TOOLKIT, VERSION)
@@ -209,6 +222,10 @@ def main(argv):
             z.write(stock2ubi, STOCK2UBI_LOCAL)
         for full, arc in uboots:
             z.write(full, arc)
+        for f in sg_files:
+            # 文件名带中文，但这是 zip 内部名字（不是 GitHub 附件名），
+            # zipfile 会自己按 UTF-8 标志位写，解压后 find_sg_file 能直接找到。
+            z.write(f, f)
 
     print("已生成 %s（%d 字节）" % (out, os.path.getsize(out)))
     with zipfile.ZipFile(out) as z:
@@ -223,6 +240,13 @@ def main(argv):
                   % (UBOOT_DIR, len(uboots), n_bytes))
         else:
             print("  （不含 U-Boot 合集）")
+        if sg_files:
+            for f in sg_files:
+                print("  包含 %s（%d 字节）" % (f, os.path.getsize(f)))
+        missing_sg = [f for f in SG_FILES if f not in sg_files]
+        if missing_sg:
+            print("  （缺少 SG350H 刷机文件：%s —— 解压后「刷过渡系统」按钮会提示缺文件）"
+                  % "、".join(missing_sg))
 
     # 给 Release 用的 ASCII 名副本，带版本号。
     # 先整个清掉，免得上次的残留被 CI 的 dist/release/* 一起传上去。

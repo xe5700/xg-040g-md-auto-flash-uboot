@@ -363,7 +363,7 @@ pip install pyserial              # 只有用「TTL / XMODEM 救砖」tab 时需
 | `--mode telnet` | 仅自动开启 Telnet（不碰 FTP） | 否 |
 | `--mode ftp` | 仅自动开启 FTP（不碰 Telnet） | 否 |
 | `--mode backup`（默认） | 开启 Telnet+FTP + 备份全部分区 | 否 |
-| `--mode flash` | 开启 Telnet+FTP + 备份 + 刷写 U-Boot | **是，危险** |
+| `--mode flash` | 开启 Telnet+FTP + 备份 + 刷写 U-Boot（`sg350h` 机型改刷过渡系统到 mtd3） | **是，危险** |
 | `--mode stock2ubi` | 上传 an758x-stock2ubi + 自动备份校验 + 打开网页 | 否（刷写在它网页里做） |
 | `--mode report` | 导出诊断包 zip（密码相关文件 + 密文 + 本地密钥表） | 否（只读下载） |
 | `--mode ttl` | TTL / XMODEM 救砖：把 `bl31+u-boot.fip` 送进设备内存 | 否（只写内存，不碰 flash） |
@@ -375,11 +375,13 @@ python3 flash.py --model bel      --mode backup   # 贝尔 XG-040G-MD / XG-140G-
 python3 flash.py --model hg5585f  --mode backup   # 烽火 HG5585F CT
 python3 flash.py --model sg350h   --mode telnet   # 星网锐捷 SG350H：开 Telnet
 python3 flash.py --model sg350h   --mode backup   # 星网锐捷 SG350H：备份全部分区
+python3 flash.py --model sg350h   --mode flash    # 星网锐捷 SG350H：刷过渡系统（危险）
 ```
 
-星网锐捷 SG350H 目前**只支持 `--mode telnet` 和 `--mode backup`**，别的模式会
-立刻被拦下并说明原因（这台机器没有可用 FTP、没有 stock2ubi、也没有 tcboot
-通道，刷机流程还没实现）。
+星网锐捷 SG350H 目前**只支持 `--mode telnet` / `backup` / `flash`**，别的模式
+会立刻被拦下并说明原因（这台机器没有可用 FTP、没有 stock2ubi，也没有 tcboot
+那套 U-Boot 通道）。它的 `--mode flash` 刷的是过渡系统（mtd3），细节见
+「刷过渡系统」一节。
 
 图形界面里对应这些按钮（在各自的 tab 里）：
 
@@ -390,8 +392,8 @@ python3 flash.py --model sg350h   --mode backup   # 星网锐捷 SG350H：备份
 - **烽火 tab**：`① 开启 Telnet`、`② 备份并刷 U-Boot（stock2ubi）`、`重启光猫`、
   `导出诊断包`。
 - **星网锐捷 SG350H tab**：`① 一键开启 Telnet`、`② 备份全部分区` 两个动作
-  按钮，外加一个「只读模式」勾选框（勾上只登录看设备当前配置、不提交修改）。
-  没有刷机区——这台机器的刷写流程还没适配。
+  按钮，外加一个「只读模式」勾选框（勾上只登录看设备当前配置、不提交修改）；
+  下面是刷过渡系统区：`③ 刷过渡系统到 mtd3`（默认锁定，要勾「我了解风险」）。
 - **TTL / XMODEM 救砖 tab**：`刷入 U-Boot（bl31 + u-boot.fip）`、
   `只看日志（检查线接对没有）`，另外两个灰着的按钮（`刷入 preloader` /
   `刷入 firstblock`）还没实现，见「TTL / XMODEM 救砖」一节。
@@ -756,9 +758,77 @@ SHA256 完全相同——这是正常的，不是读重复了。
 python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
 ```
 
-再次强调：**本流程只读 `/dev/mtd*`，不写任何分区。** 刷机（按教程去写
-`mtd3` initramfs、重置 `mtd7` 的启动槽、`nandwrite`）**还没实现**，
-`--mode flash` 会被直接拦下。
+再次强调：**备份流程只读 `/dev/mtd*`，不写任何分区。** 写入是下面那一节。
+
+### 刷过渡系统（第三个按钮，默认锁着）
+
+刷的是**过渡系统（initramfs）**，不是最终固件：它跑在内存里，重启就没了。
+作用很单纯——先拿到一个能 `sysupgrade` 的环境，再从那边刷正式版。
+
+界面上先勾「我了解风险，启用刷机功能」按钮才解锁，点了还会弹确认框。
+
+只写两个分区：
+
+| 分区 | 什么时候写 | 写什么 |
+|---|---|---|
+| mtd7 `others` | **仅当**启动槽标记是 B 槽时 | 自带的归零版 `mtd7.bin` |
+| mtd3 `kernel0` | 每次都写 | `sg350h过渡固件.itb.bin` |
+
+`mtd1`（`boot`/U-Boot）从头到尾不会被写，B 槽 `mtd6` 的原厂内核也不会动。
+
+**为什么 mtd7 这一步不能省**：启动走哪个槽由 mtd7 头部那行 ASCII 里的
+`BootImageNum` 决定——`0x00000000` 优先 A 槽 `mtd3`，`0x00000001` 优先 B 槽
+`mtd6`。设备只要升级过一次就会被置成 `1`，这时不重置，重启进的还是 B 槽
+原厂系统，过渡系统写了也进不去。
+
+**为什么必须用自带的 mtd7.bin、不能用备份的那份**：备份里 `BootImageNum`
+就是 `1`（正是它需要被重置的原因），写回去等于没做。自带这份是归零版
+（`BootImageNum=0x00000000`、`LastBooting=0x00000000`，并抹掉两个
+`ImageXStatus` 字段），与备份那份额外差 50 个字节。
+
+自带 mtd7.bin 的样子（6 MiB 里只有 132 个字节不是 `0xFF`）：
+
+```
+00000000  UpModeInfo=0x00000040,BootImageNum=0x00000000,
+          DownloadState=0x00000003,LastBooting=0x00000000,
+          MlUpCloseState=0x00000001,
+...
+00580000  5a 58 49 43 56 49 44 00 02 00 08 00   |ZXICVID.....|
+```
+
+流程固定，每一步不过就停（**不会硬写**）：
+
+1. `strings /dev/mtd7 | grep BootImageNum` 读槽号；读不出、或者是 0/1
+   之外的值 → 直接中止（不猜）。这版固件里 `/proc/csp/versionstates`
+   不存在、`upgradetest` 被裁掉、`/tagparam/flag_type` 的 `current` 是
+   状态计数（实测 `317`）而不是槽号——所以只认 mtd7 头部那行。
+2. 槽号是 `1` → 上传归零版 mtd7.bin → `flash_eraseall /dev/mtd7` →
+   `nandwrite -p /dev/mtd7` → 回读整片比对 SHA256（最多轮询 120 秒）
+3. 过渡固件先在本机验：头 16 字节必须是
+   `99 99 99 99 44 44 44 44 55 55 55 55 aa aa aa aa`，大小不超过 32 MiB
+4. 传到设备 `/tmp`（中文文件名先复制成 ASCII 名，省掉 URL 百分号编码），
+   核对设备上的字节数与本机一致，再比对一次 SHA256
+5. `flash_eraseall /dev/mtd3` → `nandwrite -p /dev/mtd3` →
+   `dd if=/dev/mtd3 | head -c <原文件大小> | sha256sum` 回读比对，
+   最后按教程打一发 `hexdump -C -n 16 /dev/mtd3`
+6. `rm -f` 掉设备上的临时文件
+
+刷完**必须真断电重启**（`reboot` 命令进不了过渡系统），然后在过渡系统里
+用 `sysupgrade` 刷正式固件
+（`ZWRT-Beta-1.4.0-...-star_sg350h-squashfs-sysupgrade.bin`）。
+
+命令行：
+
+```bash
+python3 flash.py --model sg350h --mode flash     # 会先自动备份，再刷 mtd3
+```
+
+命令行的 `--mode flash` 会真的写分区（有 `YES` 二次确认），脚本里批量用请加
+`--yes`。想只验证写入逻辑而不碰设备，用 `_check_sg_flash.py`（打桩，53 项）。
+
+**这版实现的范围**：只做教程的第 4、5 步（启动槽 + 过渡系统）。第 6 步之后
+（在过渡系统里 `sysupgrade` 刷正式固件）由用户在过渡系统里自己做，本工具
+不代劳。
 
 ## TTL / XMODEM 救砖（第四个 tab）
 

@@ -203,13 +203,16 @@ MODELS = {
         telnet_enable="webgch",
         supports_web_telnet=True,
         supports_stock2ubi=False,
-        # 刷机还没做（mtd3 initramfs + mtd7 BootImageNum 重置）。
-        # 这里如实标 False：GUI 上就不会出现点了必然失败的刷机按钮。
+        # 注意：这个字段专指「用 tcboot.bin 刷 mtd0 那种 U-Boot 刷写」，
+        # SG350H 走的是完全不同的通道（mtd7 启动槽 + mtd3 过渡系统），
+        # 所以这里仍然是 False。它的刷机能力由 family=="sg350h" 单独判定，
+        # 见 flash.sg_flash_flow() 与 gui.py 的「刷过渡系统」区。
         supports_uboot_flash=False,
         family="sg350h",
-        note="当前支持「一键开启 Telnet」与「备份全部 15 个分区」"
-             "（.gch 配置页 AES 加密提交 + dd|curl 流式回传）。"
-             "刷机尚未适配。",
+        note="支持「一键开启 Telnet」、「备份全部 15 个分区」与"
+             "「刷过渡系统到 mtd3」（.gch 配置页 AES 加密提交 + dd|curl "
+             "流式回传 + flash_eraseall/nandwrite 写 A 槽）。"
+             "U-Boot（mtd1）不碰。",
         tab_title="  星网锐捷 SG350H（移动版）  ",
     ),
 }

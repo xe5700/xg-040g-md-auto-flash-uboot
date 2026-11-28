@@ -27,14 +27,19 @@ telnet 与 ftp 是两个独立开关，各自单独检测：
 `su user_ftp` 会报 unknown user，拿不到 root，也就无法读 /dev/mtd*。所以
 backup/flash 模式会先自动开启 FTP（用完不主动关闭，建议刷完机后手动关掉）。
 
-关于星网锐捷 SG350H（--model sg350h）：目前实现了「一键开启 Telnet」与
-「备份全部分区」两件事。开 Telnet 走 .gch 配置页 + AES 加密表单提交
-（见 sg350h_telnet.py）；备份走 dd if=/dev/mtdN | curl -T - 流式回传到本机
-的临时 HTTP 服务（设备上不留临时文件，因为 /tmp 是 160 MiB tmpfs 装不下
-256 MiB 的整片镜像）。它既没有 FTP 也没有 stock2ubi 通道，刷机也还没实现，
-所以 --mode flash / stock2ubi 在这个机型上会被一开始的机型能力闸明确拦下，
-不会先去连 telnet 空转。设备重启后 telnet 会自动关闭（配置不持久化），
-每次重启后都要重新跑一次。
+关于星网锐捷 SG350H（--model sg350h）：目前实现了「一键开启 Telnet」、
+「备份全部分区」和「刷过渡系统」三件事。开 Telnet 走 .gch 配置页 + AES 加密
+表单提交（见 sg350h_telnet.py）；备份走 dd if=/dev/mtdN | curl -T - 流式回传
+到本机的临时 HTTP 服务（设备上不留临时文件，因为 /tmp 是 160 MiB tmpfs 装不下
+256 MiB 的整片镜像）。
+
+--mode flash 在这个机型上刷的是**过渡系统**，不是 U-Boot：先看 mtd7 头部的
+BootImageNum（0=A 槽 mtd3，1=B 槽 mtd6），如果是 1 就用自带的归零版 mtd7.bin
+重置，再把 initramfs 写进 mtd3，重启进临时系统后用 sysupgrade 刷正式固件。
+它没有 FTP、没有 stock2ubi、也没有 tcboot.bin 那套 U-Boot 流程，所以
+--mode stock2ubi / report 会被一开始的机型能力闸拦下。
+mtd1（boot/U-Boot）从头到尾不会被写。设备重启后 telnet 会自动关闭
+（配置不持久化），每次重启后都要重新跑一次。
 
 关于 stock2ubi 模式：把 an758x-stock2ubi 上传到设备 /tmp、chmod +x、以后台
 方式跑起来（它是 aarch64 静态 ELF，自带 HTTP 服务，默认监听 0.0.0.0:3333），
@@ -324,6 +329,33 @@ STOCK2UBI_UBOOT_URL = "https://github.com/pbs05/uboot-an758x"
 UBOOT_LAN_PORT_HINT = ("⚠️ 别接 2.5G 口：新 U-Boot 里没有 2.5G 网口的驱动，"
                        "插它拿不到 IP、也打不开恢复网页 —— "
                        "请用千兆（1G）LAN 口接电脑。")
+
+# --- 星网锐捷 SG350H：刷过渡系统（只有 A 槽 mtd3 + 启动槽标记 mtd7 这两步）---
+#
+# 这一步刷的是 **initramfs 过渡系统**，不是最终固件：它跑在内存里，重启就没了，
+# 目的是先拿到一个能干活的环境（有完整 shell、能 sysupgrade），再在那边刷正式版。
+# 所以它比普通刷机安全 —— 写坏的只是 A 槽内核，B 槽 mtd6（原厂）还在。
+#
+# 教程来源（恩山 tid-8499489），原文是「把文件放 U 盘、在设备上 dd/nandwrite」。
+# 本工具不要求 U 盘：主机起临时 HTTP 服务，设备 curl 把文件下到 /tmp 再 nandwrite，
+# 和备份通道（dd | curl）同一个套路，只是方向反过来。
+SG_TRANSITION_FILE = "sg350h过渡固件.itb.bin"   # 教程里叫 sg350h_initramfs_ok.bin
+SG_TRANSITION_REMOTE = "/tmp/sg_initramfs.bin"  # /tmp 是 160 MiB tmpfs，26 MiB 放得下
+SG_TRANSITION_MTD = 3                           # A 槽 kernel0（32 MiB）
+SG_TRANSITION_MAGIC = b"\x99\x99\x99\x99DDDDUUUU\xaa\xaa\xaa\xaa"  # 头 16 字节
+
+# mtd7（others，6 MiB）只在前 120 字节有一段 ASCII 头，其余全是 0xFF：
+#   UpModeInfo=0x00000040,BootImageNum=0x00000000,...   ← BootImageNum 才是槽号
+# 0 = 优先 A 槽 mtd3，1 = 优先 B 槽 mtd6。设备只要升级过一次就会被置 1，
+# 那时必须先把它重置回 0，否则重启还是进 B 槽的原厂系统，进不了过渡系统。
+#
+# 为什么要用自带的 mtd7.bin 而不是备份的那份：备份里 BootImageNum 就是 1
+# （正是它需要被重置的原因），写回去等于没做。自带的这份是「归零版」。
+SG_MTD7_FILE = "mtd7.bin"
+SG_MTD7_REMOTE = "/tmp/sg_mtd7.bin"
+SG_MTD7_MTD = 7
+SG_MTD7_SIZE = 0x600000                         # 6 MiB
+SG_MTD7_HEAD_PROBE = 512                        # 开头这么多字节就够读那行 ASCII 头
 
 # --- NAND 闪存 / ECC 兼容性检查（见 nandcheck.py 顶部的长注释）---
 # 背景：HG5585F / HG5382A 用并行 NAND，同型号不同批次焊不同颗粒。
@@ -3408,6 +3440,352 @@ def verify_mtd_hash(tn, index, expected_sha, label=None,
         time.sleep(interval)
 
 
+# ============ 星网锐捷 SG350H：刷过渡系统（第 4 步 + 第 5 步）============
+
+def find_sg_file(filename):
+    """定位 SG350H 刷机文件，返回绝对路径；找不到返回 None。
+
+    查找顺序与 find_stock2ubi 一致（**工具目录优先**，方便用户自行替换）：
+    exe 目录 → PyInstaller 解包目录 → 本模块目录 → 当前目录。
+    """
+    cands = []
+    if getattr(sys, "frozen", False):
+        cands.append(os.path.dirname(os.path.abspath(sys.executable)))
+        if getattr(sys, "_MEIPASS", None):
+            cands.append(sys._MEIPASS)
+    cands.append(os.path.dirname(os.path.abspath(__file__)))
+    cands.append(os.getcwd())
+    for d in cands:
+        p = os.path.join(d, filename)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _sg_ascii_copy(src, ascii_name):
+    """把文件复制到临时目录并用纯 ASCII 文件名，返回 (临时目录, 完整路径)。
+
+    为什么不直接在原目录起 HTTP 服务：`sg350h过渡固件.itb.bin` 是中文名，
+    设备侧 curl 要拼 URL，中文需要百分号编码，任何一环没编码对就是 404。
+    复制一份叫 sg_initramfs.bin 省掉全部编码问题，代价只是多占一份磁盘。
+    调用方负责 shutil.rmtree(临时目录)。
+    """
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp(prefix="sgflash_")
+    dst = os.path.join(d, ascii_name)
+    shutil.copyfile(src, dst)
+    return d, dst
+
+
+def _sg_download_to_device(tn, local_ip, srv_port, url_name, remote_path,
+                           expect_size, timeout=300):
+    """让设备用 curl 把主机上的文件下到 remote_path，并核对字节数。"""
+    print(f"[*] 上传到设备: {remote_path}（{expect_size} 字节）...")
+    if not device_has_curl(tn):
+        print("[!] 设备上没有 curl，无法用 HTTP 方式上传。")
+        sys.exit(1)
+    drain(tn)   # 先排空，否则残留的 '#' 会让 expect 立刻返回空输出
+    tn.write(f"curl -s -o {remote_path} http://{local_ip}:{srv_port}/{url_name}\n".encode())
+    if not wait_for(tn, "#", timeout=timeout):
+        print("[!] 下载超时。")
+        firewall_help(srv_port, local_ip, reason="下载刷机文件时设备没连上来。")
+        sys.exit(1)
+    got = _sg_file_size(tn, remote_path)
+    if got != expect_size:
+        print(f"[!] 设备上的文件大小不符：收到 {got}，期望 {expect_size}。")
+        print("[!] 未向任何分区写入数据，设备状态未改变。")
+        sys.exit(1)
+    print(f"[✓] 上传完成（{got} 字节）")
+    return True
+
+
+def _sg_file_size(tn, remote_path):
+    """返回设备上某文件的字节数；读不到返回 -1。"""
+    out = run_cmd(tn, f"wc -c < {remote_path} 2>/dev/null", timeout=30)
+    m = re.search(r"\b(\d{2,})\b", out)
+    return int(m.group(1)) if m else -1
+
+
+def _sg_read_boot_slot(tn):
+    """读 mtd7 头部，返回 (槽号, 原始头行, flag_type 文本)。
+
+    槽号来自 BootImageNum：0 = 优先 A 槽 mtd3，1 = 优先 B 槽 mtd6。
+    读不到返回 (None, "", "")。
+
+    为什么不用 /proc/csp/versionstates 或 upgradetest：这版原厂固件里前者
+    不存在、后者被裁掉了；/tagparam/flag_type 里的 current 是「状态计数」
+    而不是槽号，拿它判断会得出错误结论（实测 current=317）。所以只认
+    mtd7 头部那一行 ASCII。
+    """
+    head = ""
+    # 优先用 strings（教程的写法）；万一这版 busybox 没编 strings，
+    # 退回 tr 把不可打印字符换行，效果一样。
+    for cmd in ("strings /dev/mtd7 2>/dev/null | head -3",
+                "dd if=/dev/mtd7 bs=512 count=1 2>/dev/null "
+                "| tr -c '[:print:]' '\\n' | head -3"):
+        out = run_cmd(tn, cmd, timeout=30)
+        m = re.search(r"BootImageNum=(0x[0-9a-fA-F]+|\d+)", out)
+        if m:
+            head = out.strip()
+            try:
+                slot = int(m.group(1), 0)
+            except ValueError:
+                slot = None
+            flag = ""
+            fout = run_cmd(tn, "cat /tagparam/flag_type 2>/dev/null", timeout=20)
+            if fout.strip():
+                flag = fout.strip()
+            return slot, head, flag
+    return None, head, ""
+
+
+def sg_ensure_boot_slot(tn, local_ip):
+    """第 4 步：确认启动槽标记；被置成 B 槽时写回归零版 mtd7.bin。
+
+    返回 True 表示「可以往下刷 mtd3」，False 表示应当中止。
+    """
+    print("\n" + "-" * 56)
+    print("[*] 第 4 步：确认启动槽标记（mtd7 头部的 BootImageNum）")
+    print("-" * 56)
+    slot, head, flag = _sg_read_boot_slot(tn)
+    if head:
+        print(f"    {head}")
+    if flag:
+        print(f"    /tagparam/flag_type: {flag}"
+              f"（提醒：这里的 current 是状态计数，不是槽号，只作参考）")
+
+    if slot is None:
+        print("[!] 读不出 BootImageNum，为安全起见不继续。")
+        print("[!] 请先在设备上手动确认：strings /dev/mtd7 | grep BootImageNum")
+        return False
+
+    if slot == 0:
+        print("[✓] BootImageNum=0x00000000，没触发过自动切槽，直接往下走。")
+        return True
+
+    if slot != 1:
+        print(f"[!] BootImageNum=0x{slot:x} 不是预期的 0 或 1，为安全起见不继续。")
+        return False
+
+    # === 槽号是 1：必须先重置，否则重启还是进 B 槽原厂系统 ===
+    print("[!] BootImageNum=0x00000001：这台设备之前切过槽。")
+    print("[!] 不重置的话重启会进 B 槽（mtd6）的原厂系统，进不了过渡系统。")
+    print(f"[*] 用本工具自带的归零版 {SG_MTD7_FILE} 覆盖 mtd7 ...")
+    print(f"    （注意：不能用备份里的那份 —— 那份的 BootImageNum 也是 1，"
+          f"写回去等于没做）")
+
+    path = find_sg_file(SG_MTD7_FILE)
+    if not path:
+        print(f"[!] 找不到 {SG_MTD7_FILE}（应与本工具放在同一目录）。")
+        return False
+    size = os.path.getsize(path)
+    if size != SG_MTD7_SIZE:
+        print(f"[!] {SG_MTD7_FILE} 大小 {size} 不对，应为 {SG_MTD7_SIZE}。")
+        return False
+    expected_sha = _sha256sum(path)
+
+    tmpdir, local_copy = _sg_ascii_copy(path, "sg_mtd7.bin")
+    try:
+        with start_temp_server(serve_dir=tmpdir, recv_dir=tmpdir,
+                               local_ip=local_ip, allow_ip=NET.router_ip) as srv:
+            print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
+            ok, _ = probe_host_reachable(tn, local_ip, srv.port)
+            if not ok:
+                print("[!] 设备连不上这个地址，先不写 mtd7。")
+                firewall_help(srv.port, local_ip)
+                return False
+            _sg_download_to_device(tn, local_ip, srv.port, "sg_mtd7.bin",
+                                   SG_MTD7_REMOTE, size, timeout=180)
+    finally:
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    print("[*] 校验设备上的文件...")
+    ret = run_cmd(tn, f"sha256sum {SG_MTD7_REMOTE}", timeout=60)
+    m = re.search(r"\b([0-9a-f]{64})\b", ret)
+    if not m or m.group(1) != expected_sha:
+        print(f"[!] 设备上的文件校验失败（{m.group(1) if m else '无输出'}）")
+        print("[!] 未擦除、未写入任何分区。")
+        return False
+    print("[✓] 校验通过")
+
+    print(f"[*] flash_eraseall /dev/mtd{SG_MTD7_MTD} ...")
+    out = run_cmd(tn, f"flash_eraseall /dev/mtd{SG_MTD7_MTD}; echo ERASE_RC=$?",
+                  timeout=180)
+    if "ERASE_RC=0" not in out:
+        print(f"[!] 擦除失败：{out.strip()[-200:]}")
+        return False
+    print("[*] nandwrite 写入 ...")
+    out = run_cmd(tn, f"nandwrite -p /dev/mtd{SG_MTD7_MTD} {SG_MTD7_REMOTE}; "
+                      f"echo WRITE_RC=$?", timeout=300)
+    if "WRITE_RC=0" not in out:
+        print(f"[!] 写入失败：{out.strip()[-300:]}")
+        return False
+
+    # 回读整片 6 MiB 比对 SHA256：mtd7 只有前 120 字节是数据、其余全 0xFF，
+    # 而自带的 mtd7.bin 也是同样布局，所以整片内容应当逐字节一致。
+    print("[*] 回读 mtd7 校验（最多轮询 %d 秒）..." % FLASH_VERIFY_TIMEOUT)
+    deadline = time.time() + FLASH_VERIFY_TIMEOUT
+    attempt = 0
+    while True:
+        attempt += 1
+        run_cmd(tn, "sync", timeout=60)
+        out = run_cmd(tn, f"dd if=/dev/mtd{SG_MTD7_MTD} bs=4096 "
+                          f"count={SG_MTD7_SIZE // 4096} 2>/dev/null "
+                          f"| sha256sum", timeout=180)
+        m = re.search(r"\b([0-9a-f]{64})\b", out)
+        got = m.group(1) if m else None
+        print(f"    第 {attempt} 次回读: {got or '(无输出)'}")
+        if got == expected_sha:
+            print("[✓] mtd7 校验通过，启动槽标记已重置为 A 槽。")
+            break
+        if time.time() >= deadline:
+            print("[!] mtd7 回读与期望不符，已中止（未动 mtd3）。")
+            print("[!] 设备应该仍能正常启动到原厂系统，请把上面的输出反馈给作者。")
+            return False
+        time.sleep(FLASH_VERIFY_INTERVAL)
+
+    run_cmd(tn, f"rm -f {SG_MTD7_REMOTE}", timeout=30)
+    return True
+
+
+def sg_flash_transition(tn, local_ip):
+    """第 5 步：把过渡固件（initramfs）写进 A 槽 mtd3。
+
+    这是**只写一个分区**的操作：mtd3 是 A 槽 kernel0，B 槽 mtd6 的原厂内核
+    一个字节都不动。过渡系统跑在内存里，重启就没了，所以即使刷坏也能回原厂。
+    """
+    print("\n" + "-" * 56)
+    print(f"[*] 第 5 步：刷过渡系统到 mtd{SG_TRANSITION_MTD}（A 槽）")
+    print("-" * 56)
+
+    path = find_sg_file(SG_TRANSITION_FILE)
+    if not path:
+        print(f"[!] 找不到过渡固件 {SG_TRANSITION_FILE}")
+        print("[!] 请把它放到本工具同目录（教程里叫 sg350h_initramfs_ok.bin）。")
+        return False
+
+    size = os.path.getsize(path)
+    # 头 16 字节魔数：99 99 99 99 44 44 44 44 55 55 55 55 aa aa aa aa
+    with open(path, "rb") as fp:
+        magic = fp.read(16)
+    if magic != SG_TRANSITION_MAGIC:
+        print(f"[!] 文件头不是预期的过渡固件魔数（读到 {magic.hex(' ')}），"
+              f"拒绝写入。")
+        print("[!] 请确认放的是 sg350h_initramfs_ok.bin 那个文件。")
+        return False
+
+    part_size = MTD_SIZES.get(SG_TRANSITION_MTD)
+    if part_size and size > part_size:
+        print(f"[!] 过渡固件 {size} 字节 > mtd{SG_TRANSITION_MTD} 容量 {part_size}。")
+        return False
+
+    print(f"    文件: {os.path.basename(path)}（{size} 字节 / {size / 1048576:.2f} MiB）")
+    print(f"    目标: /dev/mtd{SG_TRANSITION_MTD}（A 槽 kernel0，"
+          f"{part_size} 字节）")
+    print(f"    B 槽 /dev/mtd{SG_TRANSITION_MTD + 3}（原厂内核）不会被改动。")
+
+    expected_sha = _sha256sum(path)
+    tmpdir, local_copy = _sg_ascii_copy(path, "sg_initramfs.bin")
+    try:
+        with start_temp_server(serve_dir=tmpdir, recv_dir=tmpdir,
+                               local_ip=local_ip, allow_ip=NET.router_ip) as srv:
+            print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
+            ok, _ = probe_host_reachable(tn, local_ip, srv.port)
+            if not ok:
+                print("[!] 设备连不上这个地址，先不写入。")
+                firewall_help(srv.port, local_ip)
+                return False
+            # /tmp 是 160 MiB 的 tmpfs，26 MiB 放得下；顺手报一下剩余空间
+            free = run_cmd(tn, "df -k /tmp | tail -n 1", timeout=30)
+            if free.strip():
+                print(f"    设备 /tmp: {free.strip()}")
+            _sg_download_to_device(tn, local_ip, srv.port, "sg_initramfs.bin",
+                                   SG_TRANSITION_REMOTE, size, timeout=600)
+    finally:
+        import shutil
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    print("[*] 校验设备上的文件...")
+    ret = run_cmd(tn, f"sha256sum {SG_TRANSITION_REMOTE}", timeout=180)
+    m = re.search(r"\b([0-9a-f]{64})\b", ret)
+    if not m or m.group(1) != expected_sha:
+        print(f"[!] 设备上的文件校验失败（{m.group(1) if m else '无输出'}）")
+        print("[!] 未擦除、未写入任何分区。")
+        return False
+    print("[✓] 校验通过（传输过程没有损坏）")
+
+    print(f"[*] flash_eraseall /dev/mtd{SG_TRANSITION_MTD} ...（32 MiB，慢一点）")
+    out = run_cmd(tn, f"flash_eraseall /dev/mtd{SG_TRANSITION_MTD}; "
+                      f"echo ERASE_RC=$?", timeout=300)
+    if "ERASE_RC=0" not in out:
+        print(f"[!] 擦除失败：{out.strip()[-300:]}")
+        print("[!] mtd3 现在可能是空的：接 TTL 或重跑本工具即可，B 槽原厂还在。")
+        return False
+
+    print(f"[*] nandwrite -p /dev/mtd{SG_TRANSITION_MTD} ...（26 MiB，请勿断电）")
+    out = run_cmd(tn, f"nandwrite -p /dev/mtd{SG_TRANSITION_MTD} "
+                      f"{SG_TRANSITION_REMOTE}; echo WRITE_RC=$?", timeout=900)
+    if "WRITE_RC=0" not in out:
+        print(f"[!] 写入失败：{out.strip()[-300:]}")
+        print("[!] 接 TTL 或用 --mode flash 重跑；B 槽原厂内核仍在。")
+        return False
+    print("[✓] 写入完成")
+
+    # 回读校验：头 16 字节魔数 + 整段 SHA256（按整 4096 块读，再 head 截断）
+    print("[*] 回读 /dev/mtd%d 校验..." % SG_TRANSITION_MTD)
+    blocks = (size + 4095) // 4096
+    out = run_cmd(tn, f"dd if=/dev/mtd{SG_TRANSITION_MTD} bs=4096 "
+                      f"count={blocks} 2>/dev/null | head -c {size} | sha256sum",
+                  timeout=600)
+    m = re.search(r"\b([0-9a-f]{64})\b", out)
+    got = m.group(1) if m else None
+    if got != expected_sha:
+        print(f"[!] 回读校验失败：{got or '(无输出)'}")
+        print(f"[!] 期望: {expected_sha}")
+        print("[!] 请重跑本工具；仍然不行就接 TTL 恢复。B 槽原厂内核未被改动。")
+        return False
+    print("[✓] mtd3 回读校验通过")
+
+    # 教程里的最后一步：hexdump 看一眼开头，确认不是空分区
+    out = run_cmd(tn, f"hexdump -C -n 16 /dev/mtd{SG_TRANSITION_MTD}", timeout=60)
+    for line in out.strip().splitlines():
+        if re.search(r"[0-9a-f]{2}\s", line):
+            print(f"    {line.strip()}")
+
+    run_cmd(tn, f"rm -f {SG_TRANSITION_REMOTE}", timeout=30)
+    return True
+
+
+def sg_flash_flow(tn, local_ip):
+    """SG350H 刷机总流程：确认启动槽 → 刷过渡系统。
+
+    只碰 mtd7（必要时）和 mtd3；mtd1（boot/U-Boot）绝不触碰。
+    """
+    if not sg_ensure_boot_slot(tn, local_ip):
+        print("\n[✗] 启动槽标记没处理好，已中止，未刷写 mtd3。")
+        return False
+    if not sg_flash_transition(tn, local_ip):
+        print("\n[✗] 过渡系统刷写未完成。")
+        return False
+
+    print("\n" + "=" * 56)
+    print("[✓] 过渡系统已写入 A 槽（mtd3）。")
+    print("=" * 56)
+    print("下一步（手动操作，本工具不代做）：")
+    print("  1. 断电重启这台光猫（必须真断电，reboot 命令进不了过渡系统）。")
+    print("  2. 过渡系统跑在内存里，启动后等 1~2 分钟，浏览器打开 http://192.168.1.1/")
+    print("  3. 在过渡系统里用 sysupgrade 刷正式固件：")
+    print("       ZWRT-Beta-1.4.0-immortalwrt-...-star_sg350h-squashfs-sysupgrade.bin")
+    print("     （这个文件刷到的是 B 槽区间，A 槽的过渡系统也会被正式系统取代）")
+    print("  4. 过渡系统重启后清空，下次还想进去得重新刷 mtd3。")
+    print("")
+    print("⚠️ 想回原厂：把启动槽标记再置回 1（或用备份的 mtd6 原厂分区），")
+    print("   本工具不代做；mtd1（U-Boot）从头到尾没被写过，别去动它。")
+    return True
+
+
 def find_stock2ubi(path=None):
     """定位 an758x-stock2ubi 可执行文件，返回绝对路径；找不到返回 None。
 
@@ -3674,6 +4052,8 @@ def run_flow(args, confirm_flash=None):
         "stock2ubi": "开启 Telnet + 运行 an758x-stock2ubi + 自动备份校验（网页里刷）",
         "report": "导出诊断包（密文/哈希 + 解密 so + 本地密钥表，发给作者分析）",
     }[mode]
+    if PROFILE.family == "sg350h" and mode == "flash":
+        mode_desc = "开启 Telnet + 备份 + 刷过渡系统到 mtd3（危险！）"
     print("=" * 60)
     print(f"  XG-040G-MD 工具 v{VERSION}  ·  运行模式: {mode} — {mode_desc}")
     print("=" * 60)
@@ -3684,11 +4064,9 @@ def run_flow(args, confirm_flash=None):
     # 以前放在 ftp 段后面，结果 --mode flash 会先打印 U-Boot 校验结果、
     # 探测本机 IP，才说「尚未适配」—— 对一个明确不支持刷机的机型来说，
     # 这些输出会让人误以为刷机开始了。宁可早一步、什么都不碰。
-    if PROFILE.family == "sg350h" and mode not in ("telnet", "backup"):
-        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」与"
-              f"「备份全部分区」，--mode {mode} 尚未适配。")
-        print("[*] 刷机功能还没做（教程里的 mtd3 initramfs + mtd7 启动槽"
-              "重置没有实现），请不要用本工具写入该机型的任何分区。")
+    if PROFILE.family == "sg350h" and mode not in ("telnet", "backup", "flash"):
+        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」、"
+              f"「备份全部分区」与「刷过渡系统」，--mode {mode} 尚未适配。")
         return
 
     # === 0. --reboot：只重启光猫然后退出 ===
@@ -3709,7 +4087,11 @@ def run_flow(args, confirm_flash=None):
         return
 
     # === 1. 验证 U-Boot 文件（仅 flash 模式需要） ===
-    if mode == "flash":
+    # SG350H 的 flash 模式刷的是过渡系统（mtd3），跟 tcboot.bin 没关系，
+    # 所以这一段整体跳过；它自己的文件校验在 sg_flash_transition() 里。
+    if mode == "flash" and PROFILE.family == "sg350h":
+        print("[*] SG350H 刷的是过渡系统（mtd3），不需要 tcboot.bin，跳过 U-Boot 校验。")
+    elif mode == "flash":
         if not os.path.isfile(UBOOT_FILE):
             print(f"[!] 找不到 U-Boot 文件: {UBOOT_FILE}")
             sys.exit(1)
@@ -4006,11 +4388,41 @@ def run_flow(args, confirm_flash=None):
     else:
         print(f"[*] 模式 {mode}：无需备份。")
 
-    # === 6. 刷写 U-Boot（仅 flash 模式） ===
+    # === 6. 刷写（仅 flash 模式） ===
     if mode == "flash":
         # === 6a. 机型闸（必须在任何写入之前）===
         # 放在备份**之后**、确认框**之前**：备份本身是无害的，用户可能正需要；
         # 但确认框一旦弹出来，用户点「是」就来不及了，所以必须先拦。
+        #
+        # SG350H 走自己的流程（mtd7 启动槽 + mtd3 过渡系统），不适用 tcboot
+        # 那套机型黑名单（那是 AN7581 芯片的 U-Boot 固件，两码事）。
+        if PROFILE.family == "sg350h":
+            print("\n⚠️  即将写入设备分区：")
+            print(f"    · /dev/mtd{SG_MTD7_MTD}  仅当启动槽标记是 B 槽时写回归零版")
+            print(f"    · /dev/mtd{SG_TRANSITION_MTD}  过渡系统（initramfs，"
+                  f"跑内存、重启即失效）")
+            print("    · mtd1（boot/U-Boot）**不会**被触碰")
+            if not args.get("yes"):
+                if confirm_flash is not None:
+                    if not confirm_flash():
+                        print("[*] 已取消，未做任何写入。")
+                        tn.close()
+                        return
+                else:
+                    answer = input("确认继续请输入 YES（其他任何输入都退出）：").strip()
+                    if answer != "YES":
+                        print("[*] 已取消，未做任何写入。")
+                        tn.close()
+                        return
+            ok = sg_flash_flow(tn, local_ip)
+            tn.close()
+            if not ok:
+                print("\n[✗] 刷写未完成，请按上面的提示处理。")
+                sys.exit(1)
+            if backup_dir_used:
+                print(f"\n   - 完整备份位于: {backup_dir_used}")
+            return
+
         uboot_model = device_info.get("ModelName", "") if device_info else ""
         uboot_part = device_info.get("PartNumber", "") if device_info else ""
         allowed, reason, warn_only = check_uboot_flash_allowed(uboot_model, uboot_part)
