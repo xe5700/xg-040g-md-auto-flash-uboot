@@ -381,7 +381,7 @@ class App:
         self.serial_port = tk.StringVar(value="")
         self.serial_baud = tk.StringVar(value="115200")
 
-        # 顶层：上面是 Notebook（两个机型 tab + 一个救砖 tab），下面是共用日志框。
+        # 顶层：上面是 Notebook（三个机型 tab + 一个救砖 tab），下面是共用日志框。
         # 为什么按机型分 tab 而不是一个表单切下拉框：两个厂商的流程差别太大
         # —— 贝尔要开 FTP 才能 su、要刷 tcboot.bin；烽火不用 FTP、刷写走
         # stock2ubi 网页且和备份合并成一步。放在一张表单里会有一半控件是
@@ -392,9 +392,14 @@ class App:
 
         tab_bel = ttk.Frame(notebook)
         tab_fh = ttk.Frame(notebook)
+        tab_sg = ttk.Frame(notebook)
         tab_ttl = ttk.Frame(notebook)
+        # tab 顺序 = 机型的常见程度，tab 索引到机型的映射**只**在
+        # _tab_model() 里维护一份（以前是三处硬编码 idx==1/idx==2，
+        # 加一个 tab 就得改三个地方，漏一个就把机型串错了）。
         notebook.add(tab_bel, text="  贝尔 XG-040G-MD / XG-140G-MD（移动版）  ")
         notebook.add(tab_fh, text="  烽火 HG5585F 电信版  ")
+        notebook.add(tab_sg, text="  星网锐捷 SG350H（移动版）  ")
         # 救砖 tab 独立成一页、而不是塞进两个机型 tab 里：
         #   · 它和机型无关 —— 贝尔/烽火都是 AN7581，BL2 停在 "Press x" 的样子
         #     一模一样，救砖流程没有任何区别；
@@ -403,8 +408,13 @@ class App:
         notebook.add(tab_ttl, text="  TTL / XMODEM 救砖  ")
         notebook.bind("<<NotebookTabChanged>>", self._on_tab_change)
 
+        # tab 索引 ↔ 机型的唯一映射。顺序必须与上面 notebook.add 的顺序一致。
+        # 救砖 tab 不属于任何机型（砖了就没有机型可言），所以用 None 占位。
+        self._TAB_MODELS = ("bel", "hg5585f", "sg350h", None)
+
         self._build_bel_tab(self._make_scroll_tab(tab_bel))
         self._build_fh_tab(self._make_scroll_tab(tab_fh))
+        self._build_sg_tab(self._make_scroll_tab(tab_sg))
         self._build_ttl_tab(self._make_scroll_tab(tab_ttl))
 
         # ===== 共用底部：配置按钮 + 日志 =====
@@ -907,6 +917,143 @@ class App:
                  "这是本项目作者和群里多位群友踩过的坑，请务必照做。"
         ).pack(fill="x", padx=10, pady=8)
 
+    # ---------- 星网锐捷 SG350H tab ----------
+    def _build_sg_tab(self, outer):
+        """星网锐捷 SG350H（移动智能网关）：开 Telnet + 备份全部分区。
+
+        为什么单独一个 tab 而不是并进贝尔/烽火：这套网页的协议完全不同
+        —— .gch 配置页 + AES 加密表单 + 两个 session_token，跟贝尔一个
+        GET 就开 telnet、烽火走 fh_tool RPC 都不是一回事。表单也只有
+        四个输入框，塞进别人 tab 里既挤又容易填错。
+
+        这一页刻意**不放**刷机区：SG350H 的刷写通道（mtd3 initramfs +
+        mtd7 启动槽重置 + nandwrite）还没实现，放了按钮点下去必然失败，
+        比没有按钮更糟（用户会以为是自己操作错了）。
+        """
+        self._tip_bar(
+            outer,
+            "用途：星网锐捷 SG350H 移动智能网关的「一键开启 Telnet」与「备份全部分区」。\n"
+            "网页协议走 .gch 配置页 + AES 加密提交；备份走 dd | curl 流式回传到本机，"
+            "不在设备上留任何临时文件。\n"
+            "⚠️ 请先恢复出厂：按住 reset 键 30 秒以上，直到所有指示灯闪 3 次以上；"
+            "再把电脑地址设成 192.168.1.x 网段（例如 192.168.1.100/24）。")
+
+        acct = ttk.LabelFrame(
+            outer, text="参数（保存在 config.ini 的 [sg]）", padding=8)
+        acct.pack(fill="x")
+
+        rows = [
+            ("sg", "router_ip", "光猫地址", False,
+             "光猫的管理地址，默认 192.168.1.1"),
+            ("sg", "super_username", "网页超级账号", False,
+             "恢复出厂后的默认值 CMCCAdmin"),
+            ("sg", "super_password", "网页超级密码", False,
+             "恢复出厂后的默认值 aDm8H%MdA；同时用于 telnet 里 su root 提权"),
+            ("sg", "telnet_password", "要设置的 telnet 密码", True,
+             "账号固定 admin；默认 admin!@#123，需含数字/字母/特殊字符"),
+        ]
+        self._build_account_rows(acct, rows)
+
+        ttk.Label(
+            outer, foreground="#666", justify="left", wraplength=940,
+            text="telnet 账号由设备固定为 admin，界面上不提供修改（填别的也登不上）。"
+                 "密码要满足设备的复杂度检查：长度 8~256，且同时包含数字、字母和"
+                 "特殊字符（!@#$%^&* 之类）。"
+        ).pack(anchor="w", pady=(6, 0))
+
+        ops = ttk.LabelFrame(outer, text="操作（只读取分区，不写入设备任何分区）", padding=8)
+        ops.pack(fill="x", pady=(10, 0))
+
+        row = ttk.Frame(ops)
+        row.pack(fill="x")
+        self.btn_sg_telnet = ttk.Button(
+            row, text="① 一键开启 Telnet", width=22,
+            command=lambda: self.run_sg_mode("telnet"))
+        self.btn_sg_telnet.pack(side="left")
+        self.btn_sg_backup = ttk.Button(
+            row, text="② 备份全部分区", width=22,
+            command=lambda: self.run_sg_mode("backup"))
+        self.btn_sg_backup.pack(side="left", padx=(8, 0))
+        self.sg_dry_run = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            row, text="只读模式（不提交修改，先看看设备认不认账）",
+            variable=self.sg_dry_run).pack(side="left", padx=(10, 0))
+
+        warn = self._note_box(
+            ops,
+            "注意：设备重启后 Telnet 会自动关闭 —— 这套配置不持久化，"
+            "每次刷机/重启前都要重新点一次。\n"
+            "另外「允许从广域网访问」默认关闭（WAN_Enable=0）：不要在公网上"
+            "暴露 23 端口。确实需要时用命令行 --sg-wan，界面上不提供。",
+            kind="warn")
+        warn.pack(fill="x", pady=(8, 0))
+
+        info = self._note_box(
+            ops,
+            "备份会把 15 个分区全部读出来（合计 512 MiB，其中 mtd0 是 256 MiB 整片镜像）。"
+            "每个分区独立校验大小与 SHA256，并写进 device.json；下次遇到同一台设备"
+            "（SN 相同）会自动跳过，除非点「强制重新备份」。\n"
+            "本流程只读 /dev/mtd*，不写任何分区。刷机功能尚未适配。",
+            kind="info")
+        info.pack(fill="x", pady=(6, 0))
+
+        steps = ttk.LabelFrame(
+            outer, text="开 Telnet 时会自动做这些事（顺序固定，不要中途拔网线）", padding=8)
+        steps.pack(fill="x", pady=(10, 0))
+        ttk.Label(
+            steps, justify="left", wraplength=940,
+            text="1. 校验密码复杂度（不合格的密码设备会静默拒绝，先本地拦下）\n"
+                 "2. 探测 http://192.168.1.1/ 是否可访问\n"
+                 "3. 用网页超级账号登录（密码 AES-128-CBC 加密后提交）\n"
+                 "4. 打开 tele_sec_tserver_t.gch 配置页，读当前设置并取 session_token\n"
+                 "5. 提交 TS_Enable=1 / Lan_Enable=1，把 telnet 账号设成 admin\n"
+                 "6. 回读配置确认（HTTP 200 不等于成功，必须以回读为准）\n"
+                 "7. 探 tcp/23：只有端口真的 OPEN 才算成功"
+        ).pack(anchor="w")
+
+        bsteps = ttk.LabelFrame(
+            outer, text="备份时会自动做这些事", padding=8)
+        bsteps.pack(fill="x", pady=(10, 0))
+        ttk.Label(
+            bsteps, justify="left", wraplength=940,
+            text="1. 用 admin 登录 telnet，再 su root（root 密码 = 网页超级密码）\n"
+                 "2. 读 /proc/mtd 拿到本机真实分区表（15 个分区，不写死）\n"
+                 "3. 在本机起一个临时 HTTP 服务，先让设备 curl 回 ping 一次，确认能回来\n"
+                 "4. 逐个分区 dd if=/dev/mtdN | curl -T - 上传到本机（流式，不落设备磁盘）\n"
+                 "5. 每个分区比对大小、算 SHA256，任何一项不符立刻中止\n"
+                 "6. 从网页状态页读型号/SN/版本，连同文件清单写进 backup_*/device.json"
+        ).pack(anchor="w")
+
+        ttk.Label(
+            outer, foreground="#a50e0e", justify="left", wraplength=940,
+            text="⚠️ 恢复出厂是物理操作：脚本只能等网页就绪，按 reset 键这一步"
+                 "必须你自己做。指示灯没闪够 3 次就松手，密码可能还是旧的。"
+        ).pack(anchor="w", pady=(8, 0))
+
+    def run_sg_mode(self, mode):
+        """星网锐捷 SG350H 的操作入口。"""
+        flash = self._prepare()
+        if flash is None:
+            return
+        serial = self._serial_args()
+        if serial is None:
+            return
+        args = {"mode": mode,
+                "enable_telnet": True,
+                "enable_ftp": False,
+                "yes": False,
+                "reboot": False,
+                "force_backup": False,
+                "sg_wan": False,
+                "sg_dry_run": bool(self.sg_dry_run.get())}
+        args.update(serial)
+        label = {"telnet": "一键开启 Telnet",
+                 "backup": "备份全部分区"}[mode]
+        dry = "（只读模式）" if args["sg_dry_run"] else ""
+        self.log_line(f"\n{'=' * 56}\n[*] 开始：{label}{dry}"
+                      f"（机型：{self.model.short}）\n{'=' * 56}\n")
+        self._run_flash(flash, args)
+
     # ---------- 账号行（两个 tab 共用）----------
     # ---------- TTL / XMODEM 救砖 tab ----------
     def _build_ttl_tab(self, outer):
@@ -1100,7 +1247,25 @@ class App:
             idx = self.notebook.index(self.notebook.select())
         except Exception:
             return "bel"
-        return "fh" if idx == 1 else "bel"
+        key = self._tab_model(idx)
+        return getattr(models_mod.get(key), "family", "bel") if key else "bel"
+
+    def _tab_model(self, idx=None):
+        """当前（或指定）tab 对应的机型 key；无机型 tab 返回 None。
+
+        这是 tab 索引 → 机型的**唯一**映射点。以前 `idx == 1` / `idx == 2`
+        散在 _current_family / _on_tab_change / _load_into_ui 三处，加一个
+        tab 就得改三处，漏一处就会把机型串错（拿贝尔的账号去登星网锐捷）。
+        """
+        if idx is None:
+            try:
+                idx = self.notebook.index(self.notebook.select())
+            except Exception:
+                idx = 0
+        order = getattr(self, "_TAB_MODELS", ("bel", "hg5585f", None))
+        if 0 <= idx < len(order):
+            return order[idx]
+        return None
 
     def _on_tab_change(self, *_):
         """切 tab 时同步 self.model 并存进配置（下次启动回到这个 tab）。"""
@@ -1108,12 +1273,12 @@ class App:
             idx = self.notebook.index(self.notebook.select())
         except Exception:
             idx = 0
-        if idx == 2:
-            # 第三个 tab（TTL 救砖）跟机型无关，切过去不能改用户的机型 ——
-            # 否则去救砖页看一眼回来，贝尔/烽火的账号密码就被换掉了。
+        key = self._tab_model(idx)
+        if key is None:
+            # 救砖 tab 跟机型无关，切过去不能改用户的机型 —— 否则去救砖页
+            # 看一眼回来，贝尔/烽火的账号密码就被换掉了。
             return
-        fam = self._current_family()
-        self.model = models_mod.get("hg5585f" if fam == "fh" else "bel")
+        self.model = models_mod.get(key)
         self.cfg.set("device", "model", self.model.key)
         try:
             cfgmod.save(self.cfg, os.path.join(_resource_dir(), cfgmod.CONFIG_FILE))
@@ -1209,12 +1374,21 @@ class App:
             self._su_auto = f"{uname}_ftp" if su == f"{uname}_ftp" else None
         # 上次用的是哪个 tab 就回到哪个 tab
         last = self.cfg.get("device", "model")
-        idx = 1 if last == "hg5585f" else 0
+        # 上次用的机型 → 对应 tab。查不到（比如 config 里是 sg350h 但界面
+        # 还没这一页）就退回第一个 tab，不能让 Tk 抛 IndexError。
+        order = getattr(self, "_TAB_MODELS", ("bel", "hg5585f", "sg350h", None))
+        try:
+            idx = order.index(last)
+        except ValueError:
+            idx = 0
+        if idx >= len(self.notebook.tabs()):
+            idx = 0
         try:
             self.notebook.select(idx)
         except Exception:
             pass
-        self.model = models_mod.get("hg5585f" if idx == 1 else "bel")
+        key = self._tab_model(idx) or models_mod.DEFAULT_MODEL
+        self.model = models_mod.get(key)
         if getattr(self, "auto_reboot", None) is not None:
             self.auto_reboot.set(cfgmod.get_bool(
                 self.cfg, "safety", "auto_reboot_on_login_fail", True))
@@ -1482,8 +1656,11 @@ class App:
         #   贝尔 → apply_model（机型档案打底）+ apply_to_flash（[device]/[telnet]/[super]）
         #   烽火 → apply_fh_to_flash（只读 [fh] 段，绝不碰贝尔那组键）
         # 混用会让在一个 tab 保存的值冲掉另一个 tab 的账号密码。
-        if self._current_family() == "fh":
+        fam = self._current_family()
+        if fam == "fh":
             cfgmod.apply_fh_to_flash(self.cfg, self.flash)
+        elif fam == "sg350h":
+            cfgmod.apply_sg_to_flash(self.cfg, self.flash)
         else:
             cfgmod.apply_model(self.cfg, self.flash, self.model)
             cfgmod.apply_to_flash(self.cfg, self.flash)
@@ -1505,6 +1682,17 @@ class App:
         def val(section, key):
             var = self.vars.get((section, key))
             return var.get().strip() if var is not None else ""
+
+        if self.model.key == "sg350h":
+            # 星网锐捷 SG350H 用的是自己那一套 [sg] 段：网页账号是 CMCCAdmin，
+            # telnet 账号设备端固定 admin（界面不提供修改），能改的只有密码。
+            return {
+                "router_ip": val("sg", "router_ip") or "192.168.1.1",
+                "super_username": val("sg", "super_username"),
+                "super_password": val("sg", "super_password"),
+                "telnet_username": "admin",
+                "telnet_password": val("sg", "telnet_password"),
+            }
 
         creds = {
             "router_ip": val("device", "router_ip") or val("fh", "router_ip"),
@@ -2353,6 +2541,39 @@ def self_test():
     except Exception as e:  # noqa: BLE001
         problems.append(f"缺模块 fhreport: {type(e).__name__}: {e}")
         print(f"  [✗] fhreport — {e}")
+
+    # 2b-5. 星网锐捷 SG350H 一键开 Telnet 的后端（第三个 tab）。
+    # 和 ttl_rescue.py 同类：flash.py 从**磁盘**加载它，必须写进 build_exe.spec
+    # 的 datas。这里顺手跑一遍 AES 固定向量 —— 纯 Python 回退实现（用户机器上
+    # 没装 pycryptodome 时走的那条路）算错了，设备只会回一个 400，从错误信息
+    # 完全看不出是加密错了还是 token 用错了。
+    _path = find_resource("sg350h_telnet.py")
+    if not _path:
+        problems.append("找不到 sg350h_telnet.py —— 星网锐捷 SG350H 一键开 Telnet 不可用"
+                        "（build_exe.spec 的 datas 里必须带上它）")
+        print("  [✗] sg350h_telnet.py 未找到 —— SG350H tab 不可用")
+    else:
+        try:
+            import importlib.util
+            _spec = importlib.util.spec_from_file_location(
+                "sg350h_telnet_selftest", _path)
+            _mod = importlib.util.module_from_spec(_spec)
+            _spec.loader.exec_module(_mod)
+            # 设备上的真实密文（固件 2025-12-18 实测）
+            for _plain, _want in (
+                    ("aDm8H%MdA", "uUBo3s0x+Yl/8MM4a+Apug=="),
+                    ("admin!@#123", "HFn7H+fj6KZnqrJb2csvIA==")):
+                _got = _mod.encrypt_pwd(_plain)
+                if _got != _want:
+                    raise RuntimeError(
+                        f"AES 固定向量不符：{_plain!r} → {_got!r}，应为 {_want!r}")
+            if _mod.validate_password(_mod.TELNET_PASS_DEFAULT):
+                raise RuntimeError("默认 telnet 密码没通过复杂度校验")
+            print(f"  [✓] sg350h_telnet.py 加载成功"
+                  f"（AES 向量校验通过，默认密码 {_mod.TELNET_PASS_DEFAULT}）")
+        except Exception as e:  # noqa: BLE001
+            problems.append(f"sg350h_telnet.py 加载失败: {type(e).__name__}: {e}")
+            print(f"  [✗] sg350h_telnet.py — {type(e).__name__}: {e}")
 
     # 2c. 机型注册表
     try:

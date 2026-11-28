@@ -19,6 +19,7 @@ import os
 # ---------- 机型 id（命令行 / config.ini 里用的短名）----------
 BEL = "bel"          # 贝尔 / 上海诺基亚贝尔（NBEL）XG-040G-MD、XG-140G-MD
 HG5585F = "hg5585f"  # 烽火 FiberHome HG5585F CT（电信）
+SG350H = "sg350h"    # 星网锐捷 SG350H 智能网关（移动，中兴 ZX279133 芯片）
 DEFAULT_MODEL = BEL
 
 
@@ -73,8 +74,10 @@ class Model:
         # tftp=设备侧 busybox tftp 推到主机的临时 TFTP 服务器；
         # auto=先探测 curl，没有才退 tftp（默认，最稳）。
         self.backup_transport = kw.get("backup_transport", "auto")
-        # telnet 开启方式：web=网页一键开（贝尔）、fhtool=用 fh_tool RPC 开
-        # （烽火，无需登录）、manual=只能手动开
+        # telnet 开启方式：web=贝尔 CGI 网页一键开（/system.cgi?telnet+on）、
+        # fhtool=用 fh_tool RPC 开（烽火，无需登录）、
+        # webgch=星网锐捷的 .gch 配置页开（SG350H，见 sg350h_telnet.py）、
+        # manual=只能手动开
         self.telnet_enable = kw.get("telnet_enable", "web")
         # 功能开关
         self.supports_web_telnet = kw.get("supports_web_telnet",
@@ -87,6 +90,11 @@ class Model:
         self.family = kw.get("family", "bel")
         # 说明文案
         self.note = kw.get("note", "")
+        # GUI 里对应的 tab 名（只有「流程至少有一个按钮」的机型才建 tab）
+        self.tab_title = kw.get("tab_title", name)
+        # 是否在 GUI 里单独占一个 tab。False 表示这个机型只能在命令行用
+        # （流程还没做出来，放个空 tab 只会让人误点）。
+        self.gui_tab = kw.get("gui_tab", True)
 
     def __repr__(self):
         return f"<Model {self.key} {self.name}>"
@@ -166,6 +174,43 @@ MODELS = {
         family="fh",
         note="开 telnet 走 8080 的 fh_tool 加密 RPC（无需登录后台）；"
              "刷 U-Boot 走 an758x-stock2ubi 网页。",
+        tab_title="  烽火 HG5585F 电信版  ",
+    ),
+    SG350H: Model(
+        SG350H,
+        name="星网锐捷 SG350H（移动智能网关）",
+        short="星网锐捷",
+        router_ip="192.168.1.1",
+        web_port=80,
+        # 网页超级账号：恢复出厂后的默认值（与贝尔同为移动定制机的通用值）
+        super_user="CMCCAdmin",
+        super_password="aDm8H%MdA",
+        # telnet 账号固定 admin，密码可自定义，默认 admin!@#123
+        telnet_user="admin",
+        telnet_password="admin!@#123",
+        # telnet 登录后是受限用户 uid=108(csp)；`su root` + 超级密码
+        # （与网页超级密码相同，实测 = aDm8H%MdA）可以拿到 uid=0。
+        # 注意必须写 su_user="root"：device.py 的 su_target() 会拿它去
+        # `su root`，若留 "admin" 就会去 `su admin`（实测该账号不存在）。
+        su_user="root",
+        su_password="aDm8H%MdA",
+        # 与贝尔相反、与烽火相同：不依赖 FTP 注入账号，直接 su 即可。
+        need_ftp_for_su=False,
+        # 备份走 curl：设备 /bin/curl 实测存在（8.0.1），dd 直读 mtdN 后
+        # PUT 到主机的临时 HTTP 服务器。不用 tftp（要主机绑 69 且入站
+        # UDP 常被挡），也不用 stock2ubi（那是 aarch64 ELF，SG350H 没跑）。
+        backup_transport="curl",
+        telnet_enable="webgch",
+        supports_web_telnet=True,
+        supports_stock2ubi=False,
+        # 刷机还没做（mtd3 initramfs + mtd7 BootImageNum 重置）。
+        # 这里如实标 False：GUI 上就不会出现点了必然失败的刷机按钮。
+        supports_uboot_flash=False,
+        family="sg350h",
+        note="当前支持「一键开启 Telnet」与「备份全部 15 个分区」"
+             "（.gch 配置页 AES 加密提交 + dd|curl 流式回传）。"
+             "刷机尚未适配。",
+        tab_title="  星网锐捷 SG350H（移动版）  ",
     ),
 }
 

@@ -81,7 +81,7 @@ datas = [
     # fhreport.py 是「导出诊断包」用的：把设备上密码相关的文件和密文打包成 zip
     # 交给作者分析。同样是按钮回调里动态 import，静态分析看不到。
     ("fhreport.py", "."),
-    # ⚠️ ttl_rescue.py 是 TTL / XMODEM 救砖（第三个标签页）。gui.py 用
+    # ⚠️ ttl_rescue.py 是 TTL / XMODEM 救砖（第四个标签页）。gui.py 用
     # spec_from_file_location **从磁盘**加载它，不是 import —— 所以它必须作为
     # 数据文件打进来；只写进 hiddenimports 是没用的（模块会被编译进 exe 的
     # PYZ 归档里，磁盘上没有这个 .py，find_resource 找不到）。
@@ -96,6 +96,10 @@ datas = [
     # 拿着空账号去逐个试）。flash.py 和 gui.py 都 import 它，静态分析能看到，
     # 但 flash.py 本身也是 datas 动态加载的，所以这里照样列一条。
     ("device.py", "."),
+    # sg350h_telnet.py 是星网锐捷 SG350H（界面上第三个 tab）的一键开 Telnet 后端。
+    # 和 ttl_rescue.py 一样是**从磁盘**加载的（flash.py 里先试 import、失败就
+    # 用 spec_from_file_location 找文件），所以必须作为数据文件打进来。
+    ("sg350h_telnet.py", "."),
 ]
 # tcboot.bin 是可选的：存在就一起打包，作为「找不到外部文件」时的兜底
 if os.path.isfile("tcboot.bin"):

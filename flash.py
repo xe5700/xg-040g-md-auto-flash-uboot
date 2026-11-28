@@ -13,6 +13,8 @@
     python3 flash.py --no-enable-telnet   # 假定 Telnet 已手动开启，不走网页步骤
     python3 flash.py --no-enable-ftp      # 假定 FTP 已手动开启，不走网页步骤
     python3 flash.py --force-backup       # 即使已有同一台设备的完整备份也重新备份
+    python3 flash.py --mode telnet --model sg350h   # 星网锐捷 SG350H：一键开启 Telnet
+    python3 flash.py --model sg350h --sg-dry-run    # SG350H：只读，先看设备认不认账
     python3 flash.py --reboot             # 只重启光猫（清掉网页会话 / telnet 锁定）
 
 模式在配置区 MODE 中设置，默认 "backup"（只读，不刷机）。
@@ -24,6 +26,15 @@ telnet 与 ftp 是两个独立开关，各自单独检测：
 关于自动开启 FTP：提权账号 user_ftp 只在 FTP 服务启用后存在，没开 FTP 时
 `su user_ftp` 会报 unknown user，拿不到 root，也就无法读 /dev/mtd*。所以
 backup/flash 模式会先自动开启 FTP（用完不主动关闭，建议刷完机后手动关掉）。
+
+关于星网锐捷 SG350H（--model sg350h）：目前实现了「一键开启 Telnet」与
+「备份全部分区」两件事。开 Telnet 走 .gch 配置页 + AES 加密表单提交
+（见 sg350h_telnet.py）；备份走 dd if=/dev/mtdN | curl -T - 流式回传到本机
+的临时 HTTP 服务（设备上不留临时文件，因为 /tmp 是 160 MiB tmpfs 装不下
+256 MiB 的整片镜像）。它既没有 FTP 也没有 stock2ubi 通道，刷机也还没实现，
+所以 --mode flash / stock2ubi 在这个机型上会被一开始的机型能力闸明确拦下，
+不会先去连 telnet 空转。设备重启后 telnet 会自动关闭（配置不持久化），
+每次重启后都要重新跑一次。
 
 关于 stock2ubi 模式：把 an758x-stock2ubi 上传到设备 /tmp、chmod +x、以后台
 方式跑起来（它是 aarch64 静态 ELF，自带 HTTP 服务，默认监听 0.0.0.0:3333），
@@ -411,11 +422,28 @@ def parse_mtd_table(text):
     return table
 
 def read_mtd_table(tn):
-    """从设备读取真实分区表并解析；读不到时返回 []。"""
-    drain(tn)
-    tn.write(b"cat /proc/mtd\n")
-    out = read_until_prompt(tn, ["#".encode()], timeout=30)
-    return parse_mtd_table(out)
+    """从设备读取真实分区表并解析；读不到时返回 []。
+
+    为什么要有重试（星网锐捷 SG350H 实测，3 次里 2 次读空）：
+    进这个函数的时刻，上一轮命令（su 提权后的 confirm_identity）留下的提示符
+    可能**还在网络里没到本地缓冲**，`drain()` 的 read_very_eager() 会捞到空，
+    紧接着写的 `cat /proc/mtd` 立刻被那个迟到提示符的 `#` 命中 —— expect 在
+    看到 # 就返回，返回的正文几乎是空的，parse_mtd_table 自然是 []。
+    这不是设备的问题，纯粹是「提示符还没到就开始等提示符」。
+    所以判据不能是「读到提示符」，必须是「读到的内容里真的有 mtd0:」。
+    重试最多 3 次，每次重新 drain，给迟到的提示符一点时间落地。
+    """
+    for attempt in range(3):
+        if attempt:
+            print(f"[*] 分区表读空，重试第 {attempt + 1} 次 ...")
+            time.sleep(0.6)
+        drain(tn)
+        tn.write(b"cat /proc/mtd\n")
+        out = read_until_prompt(tn, ["#".encode()], timeout=30)
+        table = parse_mtd_table(out)
+        if table:
+            return table
+    return []
 
 def apply_mtd_table(table):
     """用实时读到的分区表覆盖模块级的 MTD_PARTITIONS / MTD_SIZES / MTD_TABLE。
@@ -833,6 +861,80 @@ def enable_telnet_via_fhtool(mac, retry_seconds=None):
     sys.exit(1)
 
 
+def enable_telnet_via_gch(host=None, telnet_pwd=None, web_user=None,
+                          web_pass=None, enable_wan=False, dry_run=False):
+    """星网锐捷 SG350H：走 .gch 配置页 + AES 加密表单提交开启 Telnet。
+
+    为什么和贝尔分开：贝尔只要 POST 一个 `/system.cgi?telnet+on` 就完事，
+    而星网锐捷这套要先登录、再从配置页里抓**第二个** session_token，最后提交
+    一整个表单（密码还是 AES 加密 + URL 编码的）。细节和踩过的坑都写在
+    sg350h_telnet.py 的文档串里，这里只负责接到统一的日志/退出约定上。
+
+    取不到 sg350h_telnet.py 时直接退出 —— 它和 flash.py 一样是运行时用
+    importlib 从程序目录加载的，打包漏带会报 ModuleNotFoundError。
+    """
+    if is_port_open(NET.router_ip, NET.telnet_port):
+        print(f"[✓] 检测到 Telnet 已开启（{NET.router_ip}:{NET.telnet_port}），跳过开启步骤。")
+        return
+
+    try:
+        sg = _load_sg_module()
+    except Exception as e:  # noqa: BLE001
+        print(f"[!] 无法加载 sg350h_telnet.py（{e!r}），请手动开启 Telnet。")
+        sys.exit(1)
+
+    host = host or NET.router_ip
+    pwd = telnet_pwd or PROFILE.telnet_password or sg.TELNET_PASS_DEFAULT
+    user = web_user or WEB.username
+    wpwd = web_pass if web_pass is not None else WEB.password
+
+    print(f"[*] 通过网页（{user}）开启 Telnet：{host}，账号 {sg.TELNET_USER} ...")
+    if dry_run:
+        print("[*] 只读模式：只读取当前配置，不提交任何修改。")
+    res = sg.run(host=host, telnet_pwd=pwd, web_user=user, web_pass=wpwd,
+                 enable_wan=enable_wan, dry_run=dry_run, verbose=False)
+    for s in res.get("steps") or []:
+        print(f"    {'[✓]' if s['ok'] else '[✗]'} {s['step']} {s['detail']}")
+    if not res.get("ok"):
+        print(f"[!] 开启 Telnet 失败：{res.get('error') or '未知原因'}")
+        print("    提示：先确认已经恢复出厂（reset 按住 30 秒以上），"
+              "电脑地址在 192.168.1.x 网段。")
+        sys.exit(1)
+    print(f"[✓] Telnet 已开启（{host}:{NET.telnet_port}，账号 {sg.TELNET_USER} / 密码 {pwd}）")
+    print("    注意：设备重启后 telnet 会自动关闭，刷机前要重新跑一次。")
+
+
+def _load_sg_module():
+    """加载 SG350H 后端模块（打包成 exe 后它在解包目录里）。
+
+    不能简单 `import sg350h_telnet`：打包后的 exe 里源码目录不在 sys.path 上，
+    只有解包目录（sys._MEIPASS）。查找顺序和 find_stock2ubi() 一致 ——
+    **工具目录优先**，用户替换 exe 同目录那份就生效。
+    """
+    try:
+        import sg350h_telnet as mod   # 源码目录直接 import（开发/命令行）
+        return mod
+    except ImportError:
+        pass
+    import importlib.util
+    roots = []
+    if getattr(sys, "frozen", False):
+        roots.append(os.path.dirname(os.path.abspath(sys.executable)))
+        _mp = getattr(sys, "_MEIPASS", None)
+        if _mp:
+            roots.append(_mp)
+    roots.append(os.path.dirname(os.path.abspath(__file__)))
+    roots.append(os.getcwd())
+    for root in roots:
+        cand = os.path.join(root, "sg350h_telnet.py")
+        if os.path.isfile(cand):
+            spec = importlib.util.spec_from_file_location("sg350h_telnet", cand)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise FileNotFoundError("找不到 sg350h_telnet.py（应与程序放在一起）")
+
+
 def enable_telnet_via_web(retry_seconds=None):
     """通过超级账号网页接口自动开启 Telnet（免拆机）。
 
@@ -971,6 +1073,8 @@ def parse_args(argv):
             "serial_port": "", "serial_baud": None,
             "serial_user": "", "serial_password": None,
             "preloader": "", "preloader_fix": False,
+            "sg_wan": False,     # SG350H：是否同时允许 WAN 侧 telnet（默认否）
+            "sg_dry_run": False,  # SG350H：只读模式，不提交修改
             "_rest": []}          # 未识别的参数原样转给 ttl_rescue.py
     i = 0
     while i < len(argv):
@@ -1003,6 +1107,10 @@ def parse_args(argv):
             args["preloader_fix"] = True; i += 1
         elif a == "--stock2ubi-ignore-kernel":
             args["stock2ubi_ignore_kernel"] = True; i += 1
+        elif a == "--sg-wan":
+            args["sg_wan"] = True; i += 1
+        elif a == "--sg-dry-run":
+            args["sg_dry_run"] = True; i += 1
         elif a == "--no-browser":
             args["no_browser"] = True; i += 1
         elif a == "--serial-port" and i + 1 < len(argv):
@@ -1028,7 +1136,8 @@ def parse_args(argv):
             print("用法: python3 flash.py "
                   "[--mode telnet|ftp|backup|flash|stock2ubi|report|ttl] "
                   "[--no-enable-telnet] [--no-enable-ftp] [--force-backup] "
-                  "[--reboot] [--model bel|hg5585f] "
+                  "[--reboot] [--model bel|hg5585f|sg350h] "
+                  "[--sg-wan] [--sg-dry-run] "
                   "[--stock2ubi-file 路径] "
                   "[--preloader preloader.bin] [--preloader-fix] "
                   "[--stock2ubi-ignore-kernel] [--no-browser] "
@@ -1106,57 +1215,80 @@ def wait_prompt(tn, timeout=15):
 def confirm_identity(tn, timeout=10, tries=3):
     """发 id 并解析 uid，判断当前身份。返回 'root' / 'user' / None。
 
-    为什么需要重试：这台设备的 shell 在登录/su 成功后的**第一条命令会被吞掉**
-    （实测字节流：发密码后收到 b'\\r\\n$'，紧接着发的 `id` 回显为空 b''，
-    再发 `su` 才有响应）。所以这里最多发 tries 次，只要某一次读到 uid= 就返回。
+    **判据只有一个：`uid=0(` 这类实际输出。**提示符 (#/$) 不能用作判据 ——
+    两个机型各自踩过一次，都是提示符骗了人：
 
-    为什么不能用 expect 的 text 判断 root：expect 在**匹配到模式时立即返回**，
-    text 只到 b"uid=" 为止（形如 b'id\\r\\nuid='），不含后面的 "uid=0(" 这段。
-    早期实现据此判断，恒为 "user"，于是 su 明明成功却被报成失败。
-    正确做法是等到提示符后，把这段时间的全部输出拼起来再匹配。
+    1) expect 在**匹配到模式时立即返回**，text 只到 b"uid=" 为止（形如
+       b'id\r\nuid='），不含后面的 "uid=0(" 这段。早期实现据此判断，恒为
+       "user"，于是 su 明明成功却被报成失败。
+
+    2) 星网锐捷 SG350H（2026-11 实测，3/3 必现）：`su root` 收到密码后设备
+       要约 1 秒才吐出 `/ #`。这 1 秒内发出的 `id`，会被 expect **立刻匹配到
+       su 留在缓冲区里的旧提示符 `#`** —— 因为 expect 看到 # 就返回，返回的
+       text 几乎是空的，此时 acc 里只有随后 read_very_eager 捞到的 `id\r\n`
+       回显，'uid=' 一个字都还没来。于是 got_prompt=True 但拿不到 uid，接着
+       whoami 才拿到 root，结论已被写死成「失败」。
+       修法：只等 `uid=`，等不到就重试 / 走 whoami 兜底，绝不因为看见 # 就
+       认定命令已经跑完了。
 
     为什么还要退回 whoami（烽火实测踩过）：烽火 HG5585F 的 telnetadmin 登录后
     是一个**受限 shell**，`id` / `ls` / `busybox` 全被拒，只回
     "Operation not permitted"。这时按 uid 判断永远拿不到，会把「登录成功」
     误判成「认证失败」，进而触发自动重启死循环。所以：
-      - 见到提示符但拿不到 uid → 改发 `whoami`；
+      - 等不到 uid → 改发 `whoami`；
       - whoami 回 root → 'root'，回别的用户名（如 opuser）→ 'user'。
+
+    为什么还要重试：老固件的 shell 在登录/su 成功后的**第一条命令会被吞掉**
+    （实测字节流：发密码后收到 b'\\r\\n$'，紧接着发的 `id` 回显为空 b''，
+    再发 `su` 才有响应）。
     """
     for attempt in range(tries):
         try:
-            tn.read_very_eager()  # 排空残留回显
+            tn.read_very_eager()  # 排空残留回显（su 的旧提示符可能就在里面）
         except Exception:  # noqa: BLE001
             pass
         tn.write(b"id\n")
         acc = b""
-        got_prompt = False
         try:
-            # 等到提示符（# 或 $）出现，把整段输出收全
-            idx, match, text = tn.expect([_re_escape("#"), _re_escape("$"), _re_escape("Login:")], timeout=timeout)
+            # 只认 uid=（id 真跑过的证据）与 Login:（被踢回登录页）
+            idx, _match, text = tn.expect(
+                [_re_escape("uid="), _re_escape("Login:")], timeout=timeout)
             acc += text or b""
-            got_prompt = idx in (0, 1)
-            try:
-                acc += tn.read_very_eager()
-            except Exception:  # noqa: BLE001
-                pass
+            if idx == 1:
+                return None
+            if idx == 0:
+                # 匹配停在 "uid=" 上，后面还差 "0(root) gid=..." 这一段，
+                # 补读一小会儿（最多 3 秒），拿到 =N( 就够了。
+                deadline = time.time() + min(3.0, timeout)
+                while time.time() < deadline:
+                    if re.search(rb"uid=\d+\(", acc):
+                        break
+                    try:
+                        more = tn.read_very_eager()
+                    except Exception:  # noqa: BLE001
+                        break
+                    if not more:
+                        time.sleep(0.2)
+                        continue
+                    acc += more
+                s = acc.decode("utf-8", errors="ignore")
+                m = re.search(r"uid=(\d+)\(", s)
+                if m:
+                    return "root" if m.group(1) == "0" else "user"
+                # 只读到 "uid=" 却拿不到数字：退一步按前缀判断，总比误判 user 好
+                if "uid=0" in s:
+                    return "root"
+                return "user"
         except EOFError:
             return None
         except Exception:  # noqa: BLE001
             continue
-        s = acc.decode("utf-8", errors="ignore")
-        if "uid=0(" in s:
+        # 等不到 uid=：可能是受限 shell（id 被拒）→ whoami 兜底
+        who = _whoami(tn, timeout=timeout)
+        if who == "root":
             return "root"
-        if "uid=" in s:
+        if who:
             return "user"
-        if "Login:" in s:
-            return None
-        # 见到提示符却没 uid：可能是受限 shell（id 被拒），用 whoami 兜底
-        if got_prompt:
-            who = _whoami(tn, timeout=timeout)
-            if who == "root":
-                return "root"
-            if who:
-                return "user"
         # 这一条被吞了，再试一次
     return None
 
@@ -2523,7 +2655,108 @@ def collect_device_info(tn):
         except Exception as e:  # noqa: BLE001
             print(f"[*] fh_tool GetDevInfo 读取失败（{e}），SN 可能为空。")
 
+    # 星网锐捷 SG350H：上面两条路都不适用。
+    #   · hostname 是 `zxic`，没有贝尔那种 `XXX-SN` 后缀，拿不到序列号；
+    #   · 没有 cfgcli，没有 /proc/csp/versionstates，也没有 /etc/version。
+    # 实测可靠的来源有两条，都写进 device.json：
+    #   1) 网页状态页 status_dev_info_t.gch 的 6 个 td 键值对（运营商 /
+    #      设备型号 / 设备标识号 / 硬件版本 / 软件版本 / BOOT 版本）。
+    #      这是**设备自己渲染给用户看的**权威字段，不需要 root。
+    #   2) /tagparam/paramtag 里的 strings（型号 SG350H、HV1.0.350H、
+    #      STAR156A4218 等），作为交叉验证。
+    # 序列号取状态页的「设备标识号」（实测 STAR156A4218，与 br0 MAC
+    # 30:23:CD:6A:42:18 后半段一致），取不到再退回 paramtag。
+    if PROFILE.family == "sg350h" and not info.get("SerialNumber"):
+        _collect_sg_info(tn, info)
+
     return info
+
+
+def _collect_sg_info(tn, info):
+    """补齐星网锐捷 SG350H 的设备身份（型号 / SN / 版本 / MAC）。
+
+    为什么单独一个函数：SG350H 既没有 cfgcli（贝尔），也没有 fh_tool（烽火），
+    上面 collect_device_info 的两条主路在这里全部失效。实测唯一稳定、且
+    **不需要 root** 的来源是网页状态页 —— 那 6 个 td 正好是用户报修时会
+    被客服问到的字段，属于设备自报的权威值。
+
+    失败不抛异常：备份本身不依赖这些字段，只是 device.json 里少几行。
+    """
+    def _put(key, value):
+        value = (value or "").strip()
+        if value and not info.get(key):
+            info[key] = value
+
+    # 1) 网页状态页（首选：设备渲染给用户看的字段）
+    try:
+        mod = _load_sg_module()
+        dev = mod.Device(NET.router_ip, timeout=15)
+        if dev.login(WEB.username, WEB.password):
+            _, body = dev.request(
+                "getpage.gch?pid=1002&nextpage=status_dev_info_t.gch")
+            fields = mod.parse_dev_info(body.decode("utf-8", "replace"))
+            # 字段名是中文（页面上就这么写的），映射到清单里的英文键
+            mapping = {
+                "设备型号": "ModelName",
+                "设备标识号": "SerialNumber",
+                "硬件版本号": "HardwareVersion",
+                "软件版本号": "SoftwareVersion",
+                "BOOT版本号": "BootVersion",
+                "运营商": "Manufacturer",
+            }
+            for src, dst in mapping.items():
+                _put(dst, fields.get(src))
+            print(f"[*] 已从网页状态页读取设备信息"
+                  f"（{fields.get('设备型号', '?')} / "
+                  f"SN {fields.get('设备标识号', '未知')}）")
+    except Exception as e:  # noqa: BLE001
+        print(f"[*] 网页状态页读取设备信息失败（{e}），继续用其它来源。")
+
+    # 2) /tagparam/paramtag 兜底（状态页拿不到时补型号/SN）
+    if not info.get("ModelName") or not info.get("SerialNumber"):
+        try:
+            out = run_cmd(tn, "strings /tagparam/paramtag 2>/dev/null | head -20",
+                          timeout=20)
+            vals = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+            for v in vals:
+                # 型号：形如 SG350H / SG350 / SG351H
+                if re.fullmatch(r"SG\d{3}H?", v):
+                    _put("ModelName", v)
+                # 硬件版本：形如 HV1.0.350H
+                elif re.fullmatch(r"HV[\d.]+[A-Za-z]?", v):
+                    _put("HardwareVersion", v)
+                # 设备标识号：STAR + 8 位十六进制（与 MAC 后 6 字节对应）
+                elif re.fullmatch(r"STAR[0-9A-F]{8}", v):
+                    _put("SerialNumber", v)
+        except Exception:
+            pass
+
+    # 3) MAC：br0 的地址（与贝尔同一路径，实测可读）
+    if not info.get("MacAddress"):
+        try:
+            out = run_cmd(tn, "cat /sys/class/net/br0/address", timeout=15)
+            for ln in (out or "").splitlines():
+                ln = ln.strip()
+                if re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", ln):
+                    _put("MacAddress", ln.upper())
+                    break
+        except Exception:
+            pass
+
+    # 4) 内核版本（/proc/version 可读，和贝尔/烽火同一个文件名）
+    if not info.get("KernelVersion"):
+        try:
+            out = run_cmd(tn, "cat /proc/version", timeout=15)
+            for ln in (out or "").splitlines():
+                if "Linux version" in ln:
+                    _put("KernelVersion", ln.strip())
+                    break
+        except Exception:
+            pass
+
+    if not info.get("ModelName") and PROFILE.model is not None:
+        info["ModelNameFromProfile"] = (
+            getattr(PROFILE.model, "name", "") or PROFILE.model.key)
 
 def _manifest_path(backup_dir):
     return os.path.join(backup_dir, DEVICE_MANIFEST)
@@ -3445,6 +3678,19 @@ def run_flow(args, confirm_flash=None):
     print(f"  XG-040G-MD 工具 v{VERSION}  ·  运行模式: {mode} — {mode_desc}")
     print("=" * 60)
 
+    # === 0-pre. 机型能力闸：不支持的模式立刻拦下 ===
+    #
+    # 必须放在这里（横幅之后、任何联网动作之前），而不是备份段附近：
+    # 以前放在 ftp 段后面，结果 --mode flash 会先打印 U-Boot 校验结果、
+    # 探测本机 IP，才说「尚未适配」—— 对一个明确不支持刷机的机型来说，
+    # 这些输出会让人误以为刷机开始了。宁可早一步、什么都不碰。
+    if PROFILE.family == "sg350h" and mode not in ("telnet", "backup"):
+        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」与"
+              f"「备份全部分区」，--mode {mode} 尚未适配。")
+        print("[*] 刷机功能还没做（教程里的 mtd3 initramfs + mtd7 启动槽"
+              "重置没有实现），请不要用本工具写入该机型的任何分区。")
+        return
+
     # === 0. --reboot：只重启光猫然后退出 ===
     if args.get("reboot"):
         print("[*] --reboot 模式：仅重启光猫（清掉所有网页会话 / telnet 锁定）")
@@ -3527,6 +3773,9 @@ def run_flow(args, confirm_flash=None):
     elif args["enable_telnet"]:
         if PROFILE.telnet_enable == "fhtool":
             enable_telnet_via_fhtool(MAC.value)
+        elif PROFILE.telnet_enable == "webgch":
+            enable_telnet_via_gch(enable_wan=bool(args.get("sg_wan")),
+                                  dry_run=bool(args.get("sg_dry_run")))
         elif PROFILE.supports_web_telnet:
             enable_telnet_via_web()
         else:
@@ -3561,6 +3810,7 @@ def run_flow(args, confirm_flash=None):
         print("\n[✓] FTP 已开启，模式 ftp 到此结束（未做任何备份或写入）。")
         print("    需要备份请运行: python3 flash.py --mode backup")
         return
+
 
     # === 4. 连接设备：TTL 串口 或 telnet，二选一 ===
     # 两条路的产物都是同一个 tn 对象（串口那边是 SerialShell，接口与

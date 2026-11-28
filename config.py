@@ -31,7 +31,8 @@ def config_path():
 # 默认值（与 flash.py 配置区保持一致，XG-040G-MD 移动版实测值）
 DEFAULTS = {
     "device": {
-        # 机型 id（见 models.py）：bel = 贝尔移动版，hg5585f = 烽火电信版
+        # 机型 id（见 models.py）：bel = 贝尔移动版，hg5585f = 烽火电信版，
+        # sg350h = 星网锐捷 SG350H 移动智能网关
         "model": "bel",
         "router_ip": "192.168.1.1",
         "auto_enable_telnet": "true",
@@ -74,6 +75,18 @@ DEFAULTS = {
         "telnet_password": "",
         "su_password": "",
     },
+    # 星网锐捷 SG350H（第三个标签页）。
+    # 和 [fh] 同一个理由：账号体系完全不同（网页 CMCCAdmin、telnet 固定 admin），
+    # 塞进 [device]/[telnet]/[super] 会和贝尔 tab 互相覆盖。
+    "sg": {
+        "router_ip": "192.168.1.1",
+        "super_username": "CMCCAdmin",
+        "super_password": "aDm8H%MdA",
+        # telnet 账号固定 admin（设备端不接受别的账号），这里只让用户改密码
+        "telnet_password": "admin!@#123",
+        # 是否同时允许从 WAN 侧 telnet。默认否 —— 别在公网上开 23 端口。
+        "wan": "false",
+    },
     "serial": {
         # TTL 串口（拆机接线）：走这条路时不需要 Telnet / FTP / 超级密码，
         # 串口本身就是 root shell。端口一律由用户从列表里自己选，不自动探测。
@@ -81,7 +94,7 @@ DEFAULTS = {
         "port": "",            # 例如 /dev/ttyUSB0（Linux）或 COM3（Windows）
         "baudrate": "115200",
     },
-    # TTL + XMODEM 救砖（第三个标签页）。
+    # TTL + XMODEM 救砖（第四个标签页）。
     # 为什么单独一段而不是复用 [serial]：这里解决的不是「登进去执行命令」，
     # 而是设备根本起不来、只能守在串口上的场景 —— 刷完 U-Boot 后 Winbond
     # 颗粒的机型 BL2 读不出 fip 卷，会一直循环打印
@@ -132,8 +145,9 @@ _SECTION_COMMENTS = {
     "telnet": "telnet 登录与提权账号",
     "super": "网页超级管理员账号（用于自动开启 Telnet / FTP）",
     "fh": "烽火 / AN7581 家族（第二个标签页）",
+    "sg": "星网锐捷 SG350H（第三个标签页）",
     "serial": "TTL 串口（拆机接线）",
-    "rescue": "TTL / XMODEM 救砖（第三个标签页）",
+    "rescue": "TTL / XMODEM 救砖（第四个标签页）",
     "safety": "安全开关",
     "net": "主机侧临时服务（端口被占用时程序会自动顺延并改写这里）",
 }
@@ -255,6 +269,41 @@ def apply_to_flash(cfg, flash):
         flash.LOCAL_HTTP_PORT = int(cfg.get("net", "http_port"))
     except Exception:
         pass  # 非数字就沿用 flash.py 的默认值
+
+
+def sg_defaults(model=None):
+    """星网锐捷 SG350H tab 的默认值（新建配置或点「恢复默认」时用）。"""
+    import models as models_mod
+    m = model or models_mod.get("sg350h")
+    return {
+        "router_ip": m.router_ip,
+        "super_username": m.super_user,
+        "super_password": m.super_password,
+        "telnet_password": m.telnet_password,
+        "wan": "false",
+    }
+
+
+def apply_sg_to_flash(cfg, flash):
+    """把星网锐捷 SG350H tab 的配置写进运行时状态（与贝尔/烽火两套完全独立）。
+
+    telnet 账号是设备端固定的 `admin`，界面上不提供修改 —— 填别的也登不上，
+    与其让人填错，不如不显示这一栏。
+    """
+    import device as device_mod
+    import models as models_mod
+    m = models_mod.get("sg350h")
+    device_mod.configure_device("sg350h", overrides={
+        "router_ip": cfg.get("sg", "router_ip", fallback="").strip(),
+        "super_username": cfg.get("sg", "super_username", fallback="").strip(),
+        "super_password": cfg.get("sg", "super_password", fallback="").strip(),
+        "telnet_password": cfg.get("sg", "telnet_password", fallback="").strip(),
+    })
+    # 这个机型没有 FTP（也用不着：su root 只要密码），刷机也还没做；
+    # 把两个自动开关摆正，免得 run_flow 读到上一个 tab 留下的值去做多余的事。
+    flash.AUTO_ENABLE_TELNET = True
+    flash.AUTO_ENABLE_FTP = False
+    return m
 
 
 def apply_model(cfg, flash, model=None):

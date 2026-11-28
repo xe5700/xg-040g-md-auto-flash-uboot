@@ -1,7 +1,8 @@
 # 邪恶的光猫刷机工具箱（xe-pon-flash-toolkit）
 
-贝尔 XG-040G-MD / XG-140G-MD 与烽火 HG5585F 电信版的一键刷机教程。
-刷坏了也不至于扔：接一条 USB-TTL 线，用界面第三个 tab 把 U-Boot 通过
+贝尔 XG-040G-MD / XG-140G-MD、烽火 HG5585F 电信版的一键刷机教程，
+外加星网锐捷 SG350H 移动版的一键开启 Telnet 与备份全部分区。
+刷坏了也不至于扔：接一条 USB-TTL 线，用界面最后一个 tab 把 U-Boot 通过
 XMODEM 送进内存就能救回来（见「TTL / XMODEM 救砖」）。
 
 > **本项目完全免费、代码全部开源**：<https://github.com/xe5700/xg-040g-md-auto-flash-uboot>
@@ -30,16 +31,22 @@ python3 gui.py
 
 ![烽火 tab](应用截图-烽火.png)
 
-第三个 tab（**TTL / XMODEM 救砖**）—— 不碰 telnet、不需要超级密码、也不需要
+第三个 tab（星网锐捷 SG350H 移动版）—— **一键开启 Telnet** 和
+**备份全部分区**（15 个分区、共 512 MiB，走 HTTP 流式回传）：
+
+![星网锐捷 SG350H tab](应用截图-SG350H.png)
+
+第四个 tab（**TTL / XMODEM 救砖**）—— 不碰 telnet、不需要超级密码、也不需要
 网络，一条 USB-TTL 线直接把 U-Boot 送进内存：
 
 ![TTL / XMODEM 救砖 tab](应用截图-救砖.png)
 
-为什么不放一张表单里：贝尔和烽火的流程差别太大 —— 贝尔要开 FTP 才能 `su`、
-刷的是 `tcboot.bin`；烽火不用 FTP、备份和刷 U-Boot 都走 stock2ubi 的网页。
-塞在一起会有一半控件是灰的，用户很难判断「我现在到底该点哪个」。所以每个
-tab 各有各的表单、提示和按钮，互不影响，配置也分开存（贝尔在
-`[device]/[telnet]/[super]`，烽火在 `[fh]`，救砖在 `[rescue]`）。救砖 tab 是
+为什么不放一张表单里：三家厂商的流程差别太大 —— 贝尔要开 FTP 才能 `su`、
+刷的是 `tcboot.bin`；烽火不用 FTP、备份和刷 U-Boot 都走 stock2ubi 的网页；
+星网锐捷连 telnet 都要先过一层 AES 加密的 `.gch` 配置页。塞在一起会有一半
+控件是灰的，用户很难判断「我现在到底该点哪个」。所以每个 tab 各有各的表单、
+提示和按钮，互不影响，配置也分开存（贝尔在 `[device]/[telnet]/[super]`，
+烽火在 `[fh]`，星网锐捷在 `[sg]`，救砖在 `[rescue]`）。救砖 tab 是
 **唯一一个独立于机型的 tab** —— 砖了的时候机器已经不在系统里了，没有机型可言。
 
 ### 贝尔 tab（XG-040G-MD / XG-140G-MD 移动版）
@@ -166,7 +173,7 @@ telnet 密码（`FH-nE7jA%5m`）和提权密码（`Fh@`+MAC后6位）都由程�
    重启后必须立刻访问 `http://192.168.0.1` 继续完成安装；否则光猫变砖，
    只能用 XMODEM 模式救砖。这是作者和群里多位群友踩过的坑。
 
-两个 tab 的内容各自可滚动，右侧有滚动条。
+每个机型 tab 的内容各自可滚动，右侧有滚动条。
 
 `config.ini` 长这样（可以手工编辑，也可以只用界面）：
 
@@ -199,6 +206,14 @@ mac =
 super_username = telecomadmin
 super_password = nE7jA%5m
 
+# 星网锐捷 SG350H tab（同上，完全独立）
+[sg]
+router_ip = 192.168.1.1
+super_username = CMCCAdmin
+super_password = aDm8H%MdA
+telnet_password = admin!@#123
+wan = false              # 是否同时允许从 WAN 侧 telnet 进来（默认不开）
+
 # 串口（TTL / XMODEM 救砖 tab 用；在界面里选完会自动写回这里）
 [serial]
 enabled = false          # 旧「走 TTL 串口」的开关，已作废，保持 false 就行
@@ -222,6 +237,11 @@ allow_flash = false
 `[fh]` 段只有四项，因为烽火的 telnet 密码和提权密码都是程序按机型规则推的
 （`FH-nE7jA%5m` / `Fh@`+MAC后6位），不需要用户填。`mac` 留空时程序会在
 登录前自动从设备读回（见「MAC 会自动读」一节）。
+
+`[sg]` 段里的 `telnet_password` 是**你要给这台机器设的** telnet 密码
+（不是从设备上读的），必须符合设备自己的复杂度规则：8 位以上、同时含数字、
+字母和特殊字符。留默认的 `admin!@#123` 就行。`wan` 保持 `false`：开着等于
+把 telnet 暴露到外网侧，除非你明确知道自己要干什么。
 
 ### Windows 免安装版
 
@@ -272,9 +292,10 @@ xe-pon-flash-toolkit.exe --selftest --quiet
 
 ### 关于「恢复出厂设置」提示
 
-两个 tab 的顶部各有一条固定的黄色提示，说明**必须先恢复出厂设置**：按住
-reset 键 20 秒以上，让超级管理员密码回到默认值（贝尔是
-`CMCCAdmin` / `aDm8H%MdA`，烽火是 `telecomadmin` / `nE7jA%5m`），
+三个机型 tab 的顶部各有一条固定的黄色提示，说明**必须先恢复出厂设置**：
+按住 reset 键足够久，让超级管理员密码回到默认值（贝尔是
+`CMCCAdmin` / `aDm8H%MdA`，烽火是 `telecomadmin` / `nE7jA%5m`，星网锐捷是
+`CMCCAdmin` / `aDm8H%MdA` 且要求按住 **30 秒以上、指示灯闪 3 次以上**），
 程序才能自动登录网页去开启 Telnet（贝尔还要开 FTP 才能 `su`）。
 
 这条提示是常驻的使用前提说明，**不跟刷机按钮绑定**——开 Telnet、备份同样
@@ -352,7 +373,13 @@ pip install pyserial              # 只有用「TTL / XMODEM 救砖」tab 时需
 ```bash
 python3 flash.py --model bel      --mode backup   # 贝尔 XG-040G-MD / XG-140G-MD
 python3 flash.py --model hg5585f  --mode backup   # 烽火 HG5585F CT
+python3 flash.py --model sg350h   --mode telnet   # 星网锐捷 SG350H：开 Telnet
+python3 flash.py --model sg350h   --mode backup   # 星网锐捷 SG350H：备份全部分区
 ```
+
+星网锐捷 SG350H 目前**只支持 `--mode telnet` 和 `--mode backup`**，别的模式会
+立刻被拦下并说明原因（这台机器没有可用 FTP、没有 stock2ubi、也没有 tcboot
+通道，刷机流程还没实现）。
 
 图形界面里对应这些按钮（在各自的 tab 里）：
 
@@ -362,6 +389,9 @@ python3 flash.py --model hg5585f  --mode backup   # 烽火 HG5585F CT
   只用一种）；
 - **烽火 tab**：`① 开启 Telnet`、`② 备份并刷 U-Boot（stock2ubi）`、`重启光猫`、
   `导出诊断包`。
+- **星网锐捷 SG350H tab**：`① 一键开启 Telnet`、`② 备份全部分区` 两个动作
+  按钮，外加一个「只读模式」勾选框（勾上只登录看设备当前配置、不提交修改）。
+  没有刷机区——这台机器的刷写流程还没适配。
 - **TTL / XMODEM 救砖 tab**：`刷入 U-Boot（bl31 + u-boot.fip）`、
   `只看日志（检查线接对没有）`，另外两个灰着的按钮（`刷入 preloader` /
   `刷入 firstblock`）还没实现，见「TTL / XMODEM 救砖」一节。
@@ -389,6 +419,8 @@ python3 flash.py --reboot          # 只重启光猫（清掉网页会话 / teln
 - `--stock2ubi-file 路径`：指定 an758x-stock2ubi 文件（默认找程序同目录的同名文件）
 - `--stock2ubi-ignore-kernel`：跳过 stock2ubi 启动时的内核 release 检查
 - `--no-browser`：`stock2ubi` 模式下不自动打开浏览器（脚本/远程用）
+- `--sg-wan`：SG350H 开 Telnet 时同时允许 WAN 侧接入（默认只开 LAN，别乱开）
+- `--sg-dry-run`：SG350H 只登录读当前配置，不提交任何修改（排查用）
 - `-y / --yes`：`flash` 模式下跳过 YES 二次确认
 - `-h / --help`：显示用法
 
@@ -570,7 +602,165 @@ HG5585F CT 用的是 **SPI NAND**，不是 eMMC、也不是 NOR。真机上
   「U-Boot 固件下载」那段红框。直接用官方引导会卡在
   `Stored BL31 + U-Boot FIP failed (-2)` 循环里，只能走 TTL 救砖。
 
-## TTL / XMODEM 救砖（第三个 tab）
+## 星网锐捷 SG350H（移动版）
+
+这台机器跟上面两家都不一样：**它连「开 telnet」这一步都要跟网页里的加密表单
+打交道**，但好处是走的是标准配置页，不需要 FTP、不需要 su、也不用解固件。
+
+先说清楚当前能做什么：**一键开启 Telnet** 和 **备份全部分区**。刷机还没
+适配，界面上也没有对应的按钮（不做假按钮）。设备上的 telnet 登录权限是
+`uid=108(csp)`，**不是 root**，但 `su root` 用网页超级密码就能提权——备份流程
+依赖这一步。
+
+### 机器与凭据
+
+| 项目 | 值 |
+|---|---|
+| 主控 | 中兴 ZX279133（AArch64，Linux 4.19.136） |
+| 代工 | 星网锐捷 |
+| 管理页 | `http://192.168.1.1/`（页面 title 就是 `SG350H`） |
+| 网页超级账号 | `CMCCAdmin` / `aDm8H%MdA` |
+| telnet 账号 | `admin`（固定，不能改） |
+| telnet 密码 | 默认 `admin!@#123`，可自定义但要过设备复杂度校验 |
+
+**恢复出厂是物理操作**：按住 reset 键 **30 秒以上**，等到所有指示灯闪 3 次
+以上再松手。脚本没法替你做这一步，只能在你做完之后自动检测网页就绪。
+
+### 为什么不是「随便 POST 一个 URL」
+
+SG350H 的配置页是 `.gch` 那种老式中兴框架（`getpage.gch?pid=…&nextpage=…`），
+提交时密码要过一层 **AES-128-CBC / PKCS#7** 再 Base64。密钥是固定写死的：
+
+```
+key = 1111111111111111
+iv  = 0000000000000000
+```
+
+已实测的密文对照（可以直接拿去核对实现有没有写错）：
+
+| 明文 | 密文（Base64） |
+|---|---|
+| `aDm8H%MdA` | `uUBo3s0x+Yl/8MM4a+Apug==` |
+| `admin!@#123` | `HFn7H+fj6KZnqrJb2csvIA==` |
+| `1@#admin123` | `gdcE4Ik/DqBEUIwQF0hcaA==` |
+
+`tserver` 页面里还有两个 `session_token`：**必须用第二个**（`addToken2AllForms()`
+注入表单的那个）。用第一个提交会稳定返回 **HTTP 400**——这是最容易卡住人的
+一个坑，本工具取 `re.findall(...)[-1]`。
+
+提交的字段（`POST` 同一个 URL）：
+
+```
+TS_Enable=1&Wan_Enable=0&Lan_Enable=1&TS_UName=admin&TS_UPwd=<密文URL编码>
+&IF_ACTION=apply&IF_ERRORSTR=SUCC&IF_ERRORPARAM=SUCC&IF_ERRORTYPE=-1
+&_SESSION_TOKEN=<第二个token>
+```
+
+三个细节：`IF_ACTION` 必须**严格小写** `apply`；`Lan_Enable` 必须是 1
+（填 0 的话 23 端口会 Connection refused）；`TS_UPwd` 里的 `+` 和 `=` 还要
+再 URL 编码一次。
+
+### 判据不是 HTTP 200
+
+设备对「提交成功」和「提交了但没生效」都回 200。所以本工具的判据是两道：
+回读页面里 `Transfer_meaning('IF_ERRORSTR', …)` 必须是 `SUCC`、
+`TS_Enable='1'`，**然后再探一次 23 端口**，两个都过才算成功。
+
+其它几个已知坑：
+
+- **登录态会掉**（按时效 + 源 IP 绑定）。提交失败时本工具会自动重登重试一次。
+- **重启后 telnet 自动关闭**，配置不持久化，每次重启都要重开一遍。
+- 设备 telnetd 起来时会先打印一行 `ln: /lib/libjli.so: Permission denied`，
+  这是正常的噪声，不是错误。
+- `Wan_Enable` 默认 0。开着等于把 telnet 暴露到外网侧，除非明确需要，别开
+  （界面里没有这个勾，只有命令行 `--sg-wan`）。
+
+### 用法
+
+界面：第三个 tab，填好四项（光猫地址、网页超级账号/密码、要设的 telnet
+密码），点 `① 一键开启 Telnet`。想先只看不动，勾上「只读模式」。
+
+命令行：
+
+```bash
+python3 flash.py --model sg350h --mode telnet          # 一键开启
+python3 flash.py --model sg350h --mode telnet --sg-dry-run   # 只看不动
+python3 sg350h_telnet.py --json                        # 直接跑底层脚本，输出 JSON
+```
+
+`sg350h_telnet.py` 可以单独用（纯标准库，零依赖）：装了 `pycryptodome` 就用它
+的 AES，没装则用内置的纯 Python 实现，两者输出完全一致。
+
+### 备份全部分区（第二个按钮）
+
+教程里原本是让人把备份 `dd` 到 U 盘，但那要求手边有 U 盘、而且设备上得挂载
+成功。本工具改成**走 HTTP**：设备侧只读 `/dev/mtd*`，通过 `curl -T -` 流式
+回传到电脑上，**不在设备上落任何临时文件**（`/tmp` 是 160 MiB 的 tmpfs，装
+不下 256 MiB 的整片镜像，所以只能流式）。
+
+流程固定六步，中途任何一步不对就立刻中止：
+
+1. `admin` 登录 telnet，`su root`（root 密码 = 网页超级密码 `aDm8H%MdA`）
+2. `cat /proc/mtd` 读**本机真实**分区表（不写死；SG350H 是 15 个分区）
+3. 电脑侧起临时 HTTP 服务，先让设备 `curl` 回 ping 一次，确认防火墙没拦
+4. 逐分区 `dd if=/dev/mtdN | curl -s -T - http://<本机>:<端口>/<文件名>`
+5. 每个分区比对大小、算 SHA256，任一不符立刻中止（不留下不完整备份）
+6. 从网页状态页读型号/SN/版本，连同文件清单写进 `backup_*/device.json`
+
+实测这台设备（SN `STAR156A4218`、软件 `V1.3.1`）跑完一轮：
+
+| | |
+|---|---|
+| 分区数 | 15 |
+| 总大小 | 513 MiB（其中 mtd0 整片 256 MiB） |
+| 耗时 | 约 3 分钟 |
+| 清单 | `backup_20261128_221925/device.json` |
+
+分区表（`erasesize` 全是 `0x20000`）：
+
+| 分区 | 名称 | 大小 | 用途 |
+|---|---|---|---|
+| mtd0 | `whole` | 256 MiB | 整片镜像（备份用，**别写回去**） |
+| mtd1 | `boot` | 2 MiB | U-Boot，**绝对不写** |
+| mtd2 | `parameter tags` | 4 MiB | `/tagparam` |
+| mtd3 | `kernel0` | 32 MiB | A 槽内核 |
+| mtd4 | `middleware` | 4 MiB | `/important_bak` |
+| mtd5 | `usercfg` | 8 MiB | `/userconfig` |
+| mtd6 | `kernel1` | 32 MiB | B 槽（原厂兜底） |
+| mtd7 | `others` | 6 MiB | 启动槽标记 `BootImageNum` |
+| mtd8 | `wlan` | 4 MiB | `/wlan` |
+| mtd9 | `phoneapp0` | 2 MiB | Phone APP A |
+| mtd10 | `osgi0` | 30 MiB | `/usr/local/osgi` |
+| mtd11 | `plugin_data` | 99 MiB | `/usr/data` |
+| mtd12 | `osgi1` | 30 MiB | OSGi B |
+| mtd13 | `phoneapp1` | 2 MiB | Phone APP B |
+| mtd14 | `GN25L95_datas` | 1 MiB | `/bob_datas` |
+
+A/B 双槽装的是同一份原厂固件，所以 `mtd3` 与 `mtd6`、`mtd9` 与 `mtd13` 的
+SHA256 完全相同——这是正常的，不是读重复了。
+
+**这台机器上踩到的两个真机 bug**（都跟「提示符还在网络上飘」有关，改别处
+时别把它们改回去）：
+
+1. `su root` 后设备要过约 1 秒才吐 `/ #`。如果这 1 秒内就发 `id`，
+   `expect(["#"])` 会立刻命中**上一次留在缓冲里的旧提示符**，于是「看到提示符
+   但没看到 `uid=`」，被误判成提权失败。修法：身份判据只认 `uid=`，提示符
+   不再作为判据。
+2. `read_mtd_table()` 会 3 次里 2 次读成空——上一轮的迟到提示符把
+   `cat /proc/mtd` 的输出提前截断。修法：判据改成「解析出来的表真的有内容」，
+   最多重试 3 次，每次等 0.6 秒。
+
+命令行：
+
+```bash
+python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
+```
+
+再次强调：**本流程只读 `/dev/mtd*`，不写任何分区。** 刷机（按教程去写
+`mtd3` initramfs、重置 `mtd7` 的启动槽、`nandwrite`）**还没实现**，
+`--mode flash` 会被直接拦下。
+
+## TTL / XMODEM 救砖（第四个 tab）
 
 > **这一节讲的是新功能。** 早期版本里那个「走 TTL 串口」勾选框（把串口当成
 > telnet 的替代通道去备份/刷机）**已经作废、并从界面上撤掉了**，原因见本节
@@ -1064,6 +1254,13 @@ su user_ftp                     → Password: 输入 j3ba73@8
 - **恩山无线论坛**（right.com.cn）关于 HG5585F 的两个帖子（tid 8483906、8491746）
   提供了实操经验，包括「刷完先别用 2.5G 口，那个口在新 U-Boot 里没有驱动」
   这类只看代码看不出来的细节。
+- **恩山无线论坛**帖《星网锐捷 SG350H 刷机教程》
+  （<https://www.right.com.cn/forum/forum.php?mod=viewthread&tid=8499489&highlight=sg350h>）
+  —— 本工具的 SG350H 支持就是照着这个帖子做的：分区表与各分区用途、mtd0
+  整片镜像、A/B 双槽（`kernel0`/`kernel1`）与 `mtd7` 里的 `BootImageNum`
+  启动槽标记、以及「mtd1 的 U-Boot 绝对不写」这条红线，全部来自该帖的实测。
+  备份方式做了改造（帖子里是 `dd` 到 U 盘，本工具改成 `dd | curl` 流式回传到
+  电脑），但分区顺序、校验思路和「先备份再动手」的原则都照帖子来。
 
 ### 工具
 
