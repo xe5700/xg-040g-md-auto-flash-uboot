@@ -63,21 +63,14 @@ import urllib.error
 
 from urllib import request as urllib_request, parse as urllib_parse
 
-# 版本号唯一来源是 version.py。flash.py 是被 gui.py 用 importlib 动态加载的，
-# sys.path 里不一定有它自己的目录，所以失败时按文件位置再补一次。
-try:
-    from version import VERSION
-except Exception:
-    try:
-        import importlib.util as _ilu
-        _vp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "version.py")
-        _vs = _ilu.spec_from_file_location("version", _vp)
-        _vm = _ilu.module_from_spec(_vs)
-        _vs.loader.exec_module(_vm)
-        VERSION = _vm.VERSION
-    except Exception:
-        VERSION = "0.0.0"
+# 先 import config：它只依赖 stdlib，模块体里会把「程序目录」插进 sys.path
+# （见 config.ensure_import_path），后面这些同目录模块才能用普通 import 找到。
+# 以前没有这一步，所以每个import都得写成 try + spec_from_file_location 兜底，
+# 光这两处就多出 30 行样板。
+import config as _cfg_boot  # noqa: F401  （import 即生效，不直接用）
+
+# 版本号唯一来源是 version.py。
+from version import VERSION
 
 # 设备运行期状态：光猫地址 / 机型档案 / telnet 凭据 / 网页凭据 / MAC。
 # 以前这些是本文件配置区里的模块级全局变量（ROUTER_IP、MODEL_TELNET_USER、
@@ -87,21 +80,8 @@ except Exception:
 # 填的铭牌密码也从来没生效（2026-10 报障，见 HANDOFF）。
 # 现在按类别拆进 device.py，灌值的**唯一入口**是 device.configure_device()，
 # run_flow() 开头必定会调一次。
-# 与 version 同样的加载姿势：flash.py 是被 gui.py 用 importlib 动态加载的，
-# sys.path 里不一定有它自己的目录。
-try:
-    from device import NET, PROFILE, TELNET, WEB, MAC
-    import device as device_mod
-except Exception:
-    import importlib.util as _ilu_device
-    _dp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "device.py")
-    _dspec = _ilu_device.spec_from_file_location("device", _dp)
-    device_mod = _ilu_device.module_from_spec(_dspec)
-    sys.modules.setdefault("device", device_mod)
-    _dspec.loader.exec_module(device_mod)
-    NET, PROFILE, TELNET, WEB, MAC = (device_mod.NET, device_mod.PROFILE,
-                                      device_mod.TELNET, device_mod.WEB,
-                                      device_mod.MAC)
+from device import NET, PROFILE, TELNET, WEB, MAC
+import device as device_mod
 
 # ================== 配置区 ==================
 # 光猫地址 / 机型档案 / telnet 与网页凭据都在 device.py 里，本文件不再有这些
@@ -2706,46 +2686,26 @@ _MACHINE_MODULES = {
 _machine_cache = {}
 
 
-def _load_sibling(name):
-    """从程序目录加载同级 .py（打包后 / GUI 下都不保证 sys.path 有当前目录）。"""
+def _load_machine_module(name):
+    """import 机型子模块。
+
+    A 方案（2026-11）之后这里就是普通的 import —— config 模块体已经把程序目录
+    插进 sys.path 了，所以源码跑 / frozen 跑都能找到。以前那段「frozen 目录 →
+    _MEIPASS → 本文件目录 → cwd 挨个找 .py，再 spec_from_file_location 加载、
+    临时插 sys.path、setdefault 注册」的 35 行样板已经删掉：标准 import 天然
+    就有「只执行一次模块体」「sys.modules 里一份」「相对 import 能解析」这些
+    语义，自己手搓只会搓出两份模块（自检脚本里实测过 `machine_bel_selftest`
+    与 `machine_bel` 是两个不同的类对象）。
+
+    唯一的附加价值是 ImportError 时给一句能看懂的话，别让用户对着
+    `No module named 'machine_bel'` 猜。
+    """
     try:
         return __import__(name)
-    except ImportError:
-        pass
-    import importlib.util
-    roots = []
-    if getattr(sys, "frozen", False):
-        roots.append(os.path.dirname(os.path.abspath(sys.executable)))
-        _mp = getattr(sys, "_MEIPASS", None)
-        if _mp:
-            roots.append(_mp)
-    roots.append(os.path.dirname(os.path.abspath(__file__)))
-    roots.append(os.getcwd())
-    for root in roots:
-        cand = os.path.join(root, name + ".py")
-        if os.path.isfile(cand):
-            spec = importlib.util.spec_from_file_location(name, cand)
-            mod = importlib.util.module_from_spec(spec)
-            # machine_*.py 顶部有 `from machine_base import Machine`，而打包后的
-            # exe / GUI 里程序目录不一定在 sys.path 上 —— 不临时挂上去会
-            # ImportError: No module named 'machine_base'。挂的是程序自己的
-            # 目录，加载完就摘掉，不污染全局 import 行为。
-            added = root not in sys.path
-            if added:
-                sys.path.insert(0, root)
-            try:
-                spec.loader.exec_module(mod)
-            finally:
-                if added:
-                    try:
-                        sys.path.remove(root)
-                    except ValueError:
-                        pass
-            # 注册进 sys.modules：一来 machine_base 只会被真正加载一次（几个
-            # 机型子类共用同一个基类），二来重复调用不会重复执行模块体。
-            sys.modules.setdefault(name, mod)
-            return mod
-    raise ImportError("找不到 %s.py（应与程序放在一起）" % name)
+    except ImportError as e:
+        raise ImportError(
+            "找不到 %s.py（应与程序放在一起；打包时 build_exe.spec 的 datas "
+            "里必须有这一行）：%s" % (name, e))
 
 
 def get_machine(family=None):
@@ -2757,7 +2717,7 @@ def get_machine(family=None):
     mach = _machine_cache.get(fam)
     if mach is None:
         mod_name, cls_name = entry
-        mod = _load_sibling(mod_name)
+        mod = _load_machine_module(mod_name)
         mach = getattr(mod, cls_name)(_FACADE)
         _machine_cache[fam] = mach
     return mach

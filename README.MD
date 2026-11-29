@@ -1424,8 +1424,9 @@ su user_ftp                     → Password: 输入 j3ba73@8
 
 改 `machine_*.py` 时有**三条硬规矩**，违反会静默出错（文件头的文档串里也写了）：
 
-1. **不要在子类里 `import flash`**。`gui.py` 是用 `spec_from_file_location`
-   单独加载 `flash.py` 的，`import flash` 会拿到另一份实例，配置就串了。
+1. **不要在子类里 `import flash`**。子类拿到的 `self.f` 是 `flash.py` 里的
+   门面对象（`_Facade`），不是模块本体；自己再 `import flash` 会拿到另一份
+   实例，配置就串了。
 2. 一切外部名字写 `self.f.XXX`，而且必须**调用时**取。别写
    `rc = self.f.run_cmd` 这种局部别名 —— 门面每次访问都查 `flash` 的
    `globals()`，别名会把那一刻的值固化，`config.py` 的
@@ -1435,8 +1436,31 @@ su user_ftp                     → Password: 输入 j3ba73@8
 
 新增一个机型：写 `machine_<机型>.py`（继承 `Machine`，填 `KEY`/`FAMILY`/`NAME`），
 在 `flash.py` 的 `_MACHINE_MODULES` 里加一行，再把需要的名字转发出来；
-**同时**要在 `build_exe.spec` 的 `datas` 里加这个文件，否则打包后运行时会报
-「找不到 machine_xxx.py」（`gui.py --selftest` 会提前检出这个漏配）。
+**同时**要在 `build_exe.spec` 的 `datas`（和 `FLASH_HIDDEN`）里加这个文件名，
+否则打包后运行时会报 `ModuleNotFoundError: No module named 'machine_xxx'`
+（`gui.py --selftest` 会提前检出这个漏配）。
+
+### 模块是怎么被找到的（标准 `import`，不再是动态加载）
+
+早期版本用 `importlib.util.spec_from_file_location` 逐文件加载
+`flash.py` / `ttl_rescue.py` / `machine_*.py`，为的是让用户能替换 exe 同目录
+的 `.py`。2026-11 改成了**标准 `import`**，做法是 `config.py` 里的
+`ensure_import_path()`：在模块体里就把两个目录插进 `sys.path`（幂等）——
+
+1. `resource_dir()`：exe 所在目录（打包后）或源码目录（源码跑）；
+2. `sys._MEIPASS`：PyInstaller 单文件 exe 的解包目录（只在打包后存在）。
+
+**顺序是故意的**：程序目录在前，所以「把新版 `flash.py` 丢到 exe 同目录」
+依然生效，和以前动态加载的效果一样，但省掉了几十行 `try/except +
+spec_from_file_location` 样板，也不会再出现「同一模块被加载成两份、类对象
+不相等」的怪事。
+
+⚠️ 有个 PyInstaller 的细节值得记住：`PyiFrozenFinder` 会**先查 PYZ 归档**，
+查不到才回落到磁盘文件。所以只有**没被静态分析收进 PYZ** 的模块才支持热替换
+（实测：`flash.py` / `machine_*.py` / `ttl_rescue.py` / `sg350h_telnet.py` /
+`nandcheck.py` / `device.py` / `fhreport.py` 可以；`models` / `fhtool` /
+`serial_shell` / `fhfactory` / `fhdecrypt` 不行）。这不是刻意维持的契约，
+但热替换 `flash.py` 是发版后应急修 bug 的主要手段，别把它弄丢。
 
 ### 编译 Windows exe（Linux 上用 wine）
 
@@ -1457,8 +1481,10 @@ su user_ftp                     → Password: 输入 j3ba73@8
 「Windows 免安装版」的说明 —— GitHub 会删掉附件名里的非 ASCII 字符，
 与其让它隐式改名，不如自己先定名。
 
-> 改了 `flash.py` 必须重新跑 `build_exe.sh`：它是运行时动态加载的，
-> 直接替换 exe 同目录的 `flash.py` 也能生效，但想让改动进 exe 就得重打包。
+> 改了 `flash.py` 必须重新跑 `build_exe.sh`：它虽然能在运行时被 `import` 到，
+> 但要让改动随包分发就得重打包（单文件 exe 里那份是打包时解包出来的）。
+> 应急时也可以只替换 exe 同目录的 `flash.py`，同样生效（见上一节
+> 「模块是怎么被找到的」）。
 
 ### 发版（自动改版本号 + 打 tag + 触发 CI）
 

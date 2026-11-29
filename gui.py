@@ -1759,16 +1759,13 @@ class App:
 
     def _load_flash(self):
         if self.flash is None:
-            import importlib.util
-            # 用 find_resource 而不是写死路径：打包成 exe 后 flash.py 在解包
-            # 目录里，同时优先用 exe 同目录的那份，方便用户直接替换。
-            path = find_resource("flash.py")
-            if not path:
-                raise FileNotFoundError("找不到 flash.py（应与程序放在一起）")
-            spec = importlib.util.spec_from_file_location("flash", path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            self.flash = mod
+            # 普通 import。config 模块体已经把程序目录插进 sys.path
+            # （config.ensure_import_path），所以源码跑与打包成 exe 都能找到；
+            # 「exe 同目录优先」也是靠它实现的（resource_dir 排在 _MEIPASS 前面）。
+            # 以前这里是 find_resource + spec_from_file_location 六行样板，还
+            # 会加载出第二份模块实例（gui 一份、flash 内部 _load_sibling 一份）。
+            import flash
+            self.flash = flash
         # 两个 tab 用**两套完全独立**的写配置函数：
         #   贝尔 → apply_model（机型档案打底）+ apply_to_flash（[device]/[telnet]/[super]）
         #   烽火 → apply_fh_to_flash（只读 [fh] 段，绝不碰贝尔那组键）
@@ -2290,16 +2287,9 @@ class App:
 
     def _load_rescue(self):
         if self.rescue is None:
-            import importlib.util
-            # 和 _load_flash 一样用 find_resource：打包成 exe 后 ttl_rescue.py
-            # 在解包目录里，同时优先用 exe 同目录那份，方便用户直接替换。
-            path = find_resource("ttl_rescue.py")
-            if not path:
-                raise FileNotFoundError("找不到 ttl_rescue.py（应与程序放在一起）")
-            spec = importlib.util.spec_from_file_location("ttl_rescue", path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            self.rescue = mod
+            # 普通 import，理由同 _load_flash。
+            import ttl_rescue
+            self.rescue = ttl_rescue
         return self.rescue
 
     def _find_fips(self):
@@ -2660,37 +2650,26 @@ def self_test():
         print(f"  [✗] fhreport — {e}")
 
     # 2b-5. 星网锐捷 SG350H 一键开 Telnet 的后端（第三个 tab）。
-    # 和 ttl_rescue.py 同类：flash.py 从**磁盘**加载它，必须写进 build_exe.spec
-    # 的 datas。这里顺手跑一遍 AES 固定向量 —— 纯 Python 回退实现（用户机器上
-    # 没装 pycryptodome 时走的那条路）算错了，设备只会回一个 400，从错误信息
-    # 完全看不出是加密错了还是 token 用错了。
-    _path = find_resource("sg350h_telnet.py")
-    if not _path:
-        problems.append("找不到 sg350h_telnet.py —— 星网锐捷 SG350H 一键开 Telnet 不可用"
-                        "（build_exe.spec 的 datas 里必须带上它）")
-        print("  [✗] sg350h_telnet.py 未找到 —— SG350H tab 不可用")
-    else:
-        try:
-            import importlib.util
-            _spec = importlib.util.spec_from_file_location(
-                "sg350h_telnet_selftest", _path)
-            _mod = importlib.util.module_from_spec(_spec)
-            _spec.loader.exec_module(_mod)
-            # 设备上的真实密文（固件 2025-12-18 实测）
-            for _plain, _want in (
-                    ("aDm8H%MdA", "uUBo3s0x+Yl/8MM4a+Apug=="),
-                    ("admin!@#123", "HFn7H+fj6KZnqrJb2csvIA==")):
-                _got = _mod.encrypt_pwd(_plain)
-                if _got != _want:
-                    raise RuntimeError(
-                        f"AES 固定向量不符：{_plain!r} → {_got!r}，应为 {_want!r}")
-            if _mod.validate_password(_mod.TELNET_PASS_DEFAULT):
-                raise RuntimeError("默认 telnet 密码没通过复杂度校验")
-            print(f"  [✓] sg350h_telnet.py 加载成功"
-                  f"（AES 向量校验通过，默认密码 {_mod.TELNET_PASS_DEFAULT}）")
-        except Exception as e:  # noqa: BLE001
-            problems.append(f"sg350h_telnet.py 加载失败: {type(e).__name__}: {e}")
-            print(f"  [✗] sg350h_telnet.py — {type(e).__name__}: {e}")
+    # 普通 import（config 已把程序目录插进 sys.path）；这里顺手跑一遍 AES 固定
+    # 向量 —— 纯 Python 回退实现（用户机器上没装 pycryptodome 时走的那条路）
+    # 算错了，设备只会回一个 400，从错误信息完全看不出是加密错了还是 token 用错了。
+    try:
+        import sg350h_telnet as _mod
+        # 设备上的真实密文（固件 2025-12-18 实测）
+        for _plain, _want in (
+                ("aDm8H%MdA", "uUBo3s0x+Yl/8MM4a+Apug=="),
+                ("admin!@#123", "HFn7H+fj6KZnqrJb2csvIA==")):
+            _got = _mod.encrypt_pwd(_plain)
+            if _got != _want:
+                raise RuntimeError(
+                    f"AES 固定向量不符：{_plain!r} → {_got!r}，应为 {_want!r}")
+        if _mod.validate_password(_mod.TELNET_PASS_DEFAULT):
+            raise RuntimeError("默认 telnet 密码没通过复杂度校验")
+        print(f"  [✓] sg350h_telnet.py 加载成功"
+              f"（AES 向量校验通过，默认密码 {_mod.TELNET_PASS_DEFAULT}）")
+    except Exception as e:  # noqa: BLE001
+        problems.append(f"sg350h_telnet.py 加载失败: {type(e).__name__}: {e}")
+        print(f"  [✗] sg350h_telnet.py — {type(e).__name__}: {e}")
 
     # 2c. 机型注册表
     try:
@@ -2710,79 +2689,48 @@ def self_test():
         print(f"  [✗] tkinter — {e}")
 
     # 4. 真正加载 flash.py（这一步能暴露它内部的所有 import 问题）
-    path = find_resource("flash.py")
-    if not path:
-        problems.append("找不到 flash.py")
-        print("  [✗] flash.py 未找到")
-    else:
-        try:
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("flash_selftest", path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            print(f"  [✓] flash.py 加载成功"
-                  f"（版本号 {getattr(mod, 'VERSION', '未知')}，"
-                  f"内置回退分区表 {len(mod.MTD_PARTITIONS)} 个，"
-                  f"运行时以设备 /proc/mtd 为准）")
-        except Exception as e:
-            problems.append(f"flash.py 加载失败: {type(e).__name__}: {e}")
-            print(f"  [✗] flash.py — {type(e).__name__}: {e}")
+    try:
+        import flash as mod
+        print(f"  [✓] flash.py 加载成功"
+              f"（版本号 {getattr(mod, 'VERSION', '未知')}，"
+              f"内置回退分区表 {len(mod.MTD_PARTITIONS)} 个，"
+              f"运行时以设备 /proc/mtd 为准）")
+    except Exception as e:
+        problems.append(f"flash.py 加载失败: {type(e).__name__}: {e}")
+        print(f"  [✗] flash.py — {type(e).__name__}: {e}")
 
-    # 4a-pre. 机型子类模块（machine_*.py）。flash.py 的 get_machine() 用
-    # _load_sibling() 从**磁盘**加载它们（和 ttl_rescue.py 同理：PYZ 里的模块
-    # 磁盘上没有 .py，find_resource 找不到）。漏打不会在导入期报错，而是在用户
-    # 真的点「刷机」时才炸 —— 所以在这里前置判死，别等上线才发现。
-    for _mf in ("machine_base.py", "machine_bel.py",
-                "machine_fh.py", "machine_sg350h.py"):
-        _mp = find_resource(_mf)
-        if not _mp:
-            problems.append(f"找不到 {_mf} —— 该机型的刷机功能不可用"
-                            f"（build_exe.spec 的 datas 里必须带上它）")
-            print(f"  [✗] {_mf} 未找到 —— 对应机型的刷机不可用")
-            continue
+    # 4a-pre. 机型子类模块（machine_*.py）。普通 import（config 已把程序目录
+    # 插进 sys.path）。漏打会在用户真点「刷机」时才炸，所以在这里前置判死。
+    for _mf in ("machine_base", "machine_bel", "machine_fh", "machine_sg350h"):
         try:
-            import importlib.util
-            _spec = importlib.util.spec_from_file_location(
-                _mf[:-3] + "_selftest", _mp)
-            _mod = importlib.util.module_from_spec(_spec)
-            _spec.loader.exec_module(_mod)
+            _mod = __import__(_mf)
             _classes = [v for v in vars(_mod).values()
                         if isinstance(v, type) and getattr(v, "KEY", None)]
-            if not _classes and _mf != "machine_base.py":
-                raise RuntimeError("文件里没有带 KEY 的机型类")
+            # 基类本来就没有 KEY（它不绑定任何机型），这里不算错。
+            if not _classes and _mf != "machine_base":
+                raise RuntimeError("模块里没有带 KEY 的机型类")
             if not _classes:
-                print(f"  [✓] {_mf} 加载成功（抽象基类）")
+                print(f"  [✓] {_mf}.py 加载成功（抽象基类）")
                 continue
-            print(f"  [✓] {_mf} 加载成功（机型类 "
+            print(f"  [✓] {_mf}.py 加载成功（机型类 "
                   f"{' / '.join(c.__name__ for c in _classes)}）")
         except Exception as e:  # noqa: BLE001
-            problems.append(f"{_mf} 加载失败: {type(e).__name__}: {e}")
-            print(f"  [✗] {_mf} — {type(e).__name__}: {e}")
+            problems.append(f"{_mf}.py 加载失败: {type(e).__name__}: {e}")
+            print(f"  [✗] {_mf}.py — {type(e).__name__}: {e}")
 
-    # 4a. TTL / XMODEM 救砖模块。救砖 tab 用 spec_from_file_location 从**磁盘**
-    # 加载它（不是 import），所以它属于「数据文件」，必须写进 build_exe.spec 的
-    # datas；只写 hiddenimports 是不够的（那样磁盘上根本没有这个 .py）。
-    # 踩过：v2.4.0 的 exe 漏了这一行，用户点救砖报「找不到 ttl_rescue.py」。
-    _path = find_resource("ttl_rescue.py")
-    if not _path:
-        problems.append("找不到 ttl_rescue.py —— TTL / XMODEM 救砖功能不可用"
-                        "（build_exe.spec 的 datas 里必须带上它）")
-        print("  [✗] ttl_rescue.py 未找到 —— 救砖功能不可用")
-    else:
-        try:
-            import importlib.util
-            _spec = importlib.util.spec_from_file_location("ttl_rescue_selftest", _path)
-            _mod = importlib.util.module_from_spec(_spec)
-            _spec.loader.exec_module(_mod)
-            # 真跑一遍内存回环的 XMODEM 收发，确认分块/CRC/重传/EOT 链路是通的
-            _rc = _mod.selftest(verbose=False)
-            if _rc != 0:
-                raise RuntimeError(f"内置回环自检返回 {_rc}")
-            print(f"  [✓] ttl_rescue.py 加载成功（XMODEM 回环自检通过，"
-                  f"默认波特率 {_mod.DEFAULT_BAUD}）")
-        except Exception as e:  # noqa: BLE001
-            problems.append(f"ttl_rescue.py 加载失败: {type(e).__name__}: {e}")
-            print(f"  [✗] ttl_rescue.py — {type(e).__name__}: {e}")
+    # 4a. TTL / XMODEM 救砖模块。普通 import（config 已把程序目录插进 sys.path）。
+    # 踩过：v2.4.0 的 exe 漏了 ttl_rescue.py，用户点救砖报「找不到」。
+    try:
+        import ttl_rescue as _mod
+        # 真跑一遍内存回环的 XMODEM 收发，确认分块/CRC/重传/EOT 链路是通的
+        _rc = _mod.selftest(verbose=False)
+        if _rc != 0:
+            raise RuntimeError(f"内置回环自检返回 {_rc}")
+        print(f"  [✓] ttl_rescue.py 加载成功（XMODEM 回环自检通过，"
+              f"默认波特率 {_mod.DEFAULT_BAUD}）")
+    except Exception as e:  # noqa: BLE001
+        problems.append(f"ttl_rescue.py 加载失败: {type(e).__name__}: {e}")
+        print(f"  [✗] ttl_rescue.py — {type(e).__name__}: {e}")
 
     # 4b. 闪存 ECC 判定。flash.py 里是 `import nandcheck`，漏了不会崩
     # （有 try/except 兜底，只会打印「跳过闪存兼容性检查」），但华邦机型那道闸

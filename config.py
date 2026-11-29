@@ -28,6 +28,54 @@ def config_path():
     """config.ini 的完整路径。"""
     return os.path.join(resource_dir(), CONFIG_FILE)
 
+
+def ensure_import_path():
+    """把「程序目录」放进 sys.path，让本项目的模块能用普通 import 找到。
+
+    为什么需要它 —— 打包成 onefile exe 之后，Python 的 sys.path[0] 指向
+    PyInstaller 的引导目录（bootloader 相关），既不是 exe 所在目录，也不是
+    datas 解包出来的 sys._MEIPASS。结果就是 `import flash` 直接 ModuleNotFoundError。
+    源码运行时 sys.path[0] 是 gui.py 所在目录，本来就能用，但也有例外
+    （从别的目录 `python /path/to/gui.py`、被当包导入、某些 IDE/调试器）。
+    所以统一在这里插一次，两种跑法都覆盖。
+
+    顺序 —— **工具目录优先**：
+      1. resource_dir()：exe 所在目录（frozen）或源码目录（非 frozen）。
+      2. sys._MEIPASS：PyInstaller 的解包目录（只在 frozen 时存在）。
+    先 1 后 2 是故意的：用户把新版 flash.py 丢在 exe 同目录就能生效，不用重打包。
+    这正是以前用 spec_from_file_location 逐文件加载想达到的效果，现在用标准
+    import 达到了，还省掉了几十行样板。
+
+    幂等：重复调用不会把同一路径插很多遍（sys.path 里出现大量重复项会拖慢
+    每次 import 的查找）。返回插进去的路径列表，方便自检脚本与排障。
+    """
+    cands = [resource_dir()]
+    _meipass = getattr(sys, "_MEIPASS", None)
+    if _meipass:
+        cands.append(_meipass)
+    added = []
+    # 倒着插：insert(0, ...) 会让后插的排在前面，而我们要求 cands[0]（工具目录）
+    # 最终排在 sys.path 最前。顺序反了的话，用户放在 exe 同目录的 flash.py 会被
+    # 打包内置的那份盖掉 —— 恰好把「可直接替换」这个设计弄失效。
+    for d in reversed(cands):
+        if not d:
+            continue
+        try:
+            d = os.path.abspath(d)
+        except Exception:  # noqa: BLE001
+            continue
+        if d not in sys.path:
+            sys.path.insert(0, d)
+            added.append(d)
+    return added
+
+
+# 模块一被 import 就生效。放在这里而不是各入口各调一次，是因为调用方可能
+# 是 GUI、命令行、自检脚本、别的模块（比如 device.py 里 import models）。
+# 只要有人 import 了 config，后续的 import 就都能找到程序目录。
+# config.py 本身只依赖 stdlib，不会造成循环 import。
+ensure_import_path()
+
 # 默认值（与 flash.py 配置区保持一致，XG-040G-MD 移动版实测值）
 DEFAULTS = {
     "device": {

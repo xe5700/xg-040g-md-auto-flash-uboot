@@ -15,8 +15,8 @@ class FhMachine(Machine):
     """烽火 HG5585F 的机型动作。
 
     硬规矩（与 machine_sg350h.py 相同，改之前先读一遍）：
-      1. 不要 import flash —— gui.py 用 spec_from_file_location 加载 flash，
-         模块名不注册进 sys.modules，import flash 会拿到另一份实例，配置全串。
+      1. 不要 import flash —— 子类拿到的 self.f 是 flash.py 里的门面对象，
+         不是模块本体；自己再 import flash 会拿到另一份实例，配置全串。
       2. 所有外部名字一律写 self.f.XXX，而且必须调用时取；不要写
          "rc = self.f.run_cmd" 这种局部别名，否则自检脚本的 monkey-patch 打不中。
       3. 兄弟函数也一样走 self.f.，不要写 self.other_method（会绕开门面）。

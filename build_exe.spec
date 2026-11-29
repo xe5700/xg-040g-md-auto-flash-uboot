@@ -7,11 +7,18 @@
 产物：dist/xe-pon-flash-toolkit.exe（单文件、无控制台窗口）
       用户把 tcboot.bin 放到 exe 同目录即可刷机。
 
-⚠️ 关键点：flash.py 是**运行时用 importlib 动态加载**的（gui.py 里
-spec_from_file_location），PyInstaller 静态分析 gui.py 时看不到它内部的
-import。所以 flash.py 里用到的标准库必须在这里手工列进 hiddenimports，
-否则打包出来的 exe 一跑就报 ModuleNotFoundError（踩过：http.server，
-备份用的临时 HTTP 服务器就依赖它）。
+⚠️ 关键点：flash.py 及其机型子类（machine_*.py）是用**普通 import** 加载的，
+但 PyInstaller 静态分析 gui.py 时看不到 flash.py 内部的 import（它本身只在
+运行时才被 import）。所以 flash.py 里用到的标准库必须在这里手工列进
+hiddenimports，否则打包出来的 exe 一跑就报 ModuleNotFoundError
+（踩过：http.server，备份用的临时 HTTP 服务器就依赖它）。
+
+这些 .py 同时也是 datas 里的**数据文件**（不是 hiddenimports）：打包成
+单文件 exe 后它们被解到 sys._MEIPASS，config.ensure_import_path() 把
+「exe 所在目录 + _MEIPASS」插进 sys.path（exe 目录优先），于是
+`import flash` 既能找到它们，也允许用户直接替换 exe 同目录那份而不用重打包
+（已实测：往 exe 同目录丢一个 VERSION = "HOT-REPLACE-OK" 的 flash.py，
+自检日志里读到的就是这个版本号）。
 """
 import os
 import sys
@@ -60,31 +67,36 @@ _VERSION_FILE = os.path.join(SPECPATH, "_version_info.txt")
 with open(_VERSION_FILE, "w", encoding="utf-8") as _f:
     _f.write(_VERSION_INFO)
 
-# flash.py 作为数据文件带进去（而不是编译进 exe）：这样用户可以直接替换
-# exe 同目录的 flash.py 来改配置区，不用重新打包。
-# config.py 是 gui.py 的 import 依赖，会被正常编译进 exe，不需要重复打包。
-# 这几个都是**运行时才 import** 的本地模块（gui.py 用 importlib 加载
-# flash.py，flash.py 再按机型/接入方式延迟 import fhtool / serial_shell），
-# PyInstaller 静态分析看不到它们，所以必须显式当数据文件带进去。
-# 好处是用户也能直接替换 exe 同目录的那一份。
+# 这些本地 .py 同时进 datas：单文件 exe 下它们被解到 sys._MEIPASS，
+# config.ensure_import_path() 把「exe 目录 + _MEIPASS」插进 sys.path（exe 目录
+# 在前），`import flash` 就能找到。
+#
+# 哪些会真的进 PYZ、哪些只以 datas 形式存在，取决于 PyInstaller 静态分析能否
+# 顺着 import 链条看到它们 —— 所以名单不必精确：datas 这份一定会解包出来，
+# 静态分析漏了也有兜底。运行时的判据只有一条：self_test() 能不能 import 到
+# （_check_bundle_guard.py 守着这条）。
+#
+# ⚠️ 关于「热替换」：只有**没进 PYZ** 的那些，用户替换 exe 同目录同名 .py 才
+# 生效（PYZ 里的模块由 PyiFrozenFinder 先命中，文件系统那份会被盖过去）。
+# 实测 → 目前 flash.py / machine_*.py / ttl_rescue.py / sg350h_telnet.py /
+# nandcheck.py / device.py / fhreport.py 可热替换；models / fhtool /
+# serial_shell / fhfactory / fhdecrypt 已在 PYZ 里，替换无效。这是静态分析的
+# 副产物，不是需要刻意维持的契约。
 datas = [
     ("flash.py", "."),
     ("models.py", "."),
     ("fhtool.py", "."),
     ("serial_shell.py", "."),
-    # fhfactory.py 是 flash.py 在烽火备份后动态 import 的（生成 1 MiB factory），
-    # 静态分析看不到，必须作为数据文件一起打包。
+    # fhfactory.py 是 flash.py 在烽火备份后动态 import 的（生成 1 MiB factory）。
     ("fhfactory.py", "."),
     # fhdecrypt.py 同理：只有 telnet 密码被拒时才动态 import（解 param.pdt.enc）。
     # 它是「密码找回」兜底通道的核心，漏打就等于这条功能在 exe 里不存在。
     ("fhdecrypt.py", "."),
     # fhreport.py 是「导出诊断包」用的：把设备上密码相关的文件和密文打包成 zip
-    # 交给作者分析。同样是按钮回调里动态 import，静态分析看不到。
+    # 交给作者分析。同样是按钮回调里动态 import。
     ("fhreport.py", "."),
-    # ⚠️ ttl_rescue.py 是 TTL / XMODEM 救砖（第四个标签页）。gui.py 用
-    # spec_from_file_location **从磁盘**加载它，不是 import —— 所以它必须作为
-    # 数据文件打进来；只写进 hiddenimports 是没用的（模块会被编译进 exe 的
-    # PYZ 归档里，磁盘上没有这个 .py，find_resource 找不到）。
+    # ttl_rescue.py 是 TTL / XMODEM 救砖（第四个标签页）。gui.py 里 `import
+    # ttl_rescue`，同样靠 datas 解包到 _MEIPASS 才能被 import 到。
     # 踩过：v2.4.0 的 exe 漏了这一行，用户点救砖报「找不到 ttl_rescue.py」。
     ("ttl_rescue.py", "."),
     # nandcheck.py 是 flash.py 里 `import nandcheck` 判断 preloader 的 ECC 与
@@ -93,17 +105,14 @@ datas = [
     ("nandcheck.py", "."),
     # device.py 是机型/凭据/端口这些「每台机器不一样的量」的归属地（2026-10 重构：
     # 以前是 flash.py 里一堆模块级 global，GUI 走 run_flow() 时没人灌 → 贝尔机型
-    # 拿着空账号去逐个试）。flash.py 和 gui.py 都 import 它，静态分析能看到，
-    # 但 flash.py 本身也是 datas 动态加载的，所以这里照样列一条。
+    # 拿着空账号去逐个试）。flash.py 和 gui.py 都 import 它。
     ("device.py", "."),
     # sg350h_telnet.py 是星网锐捷 SG350H（界面上第三个 tab）的一键开 Telnet 后端。
-    # 和 ttl_rescue.py 一样是**从磁盘**加载的（flash.py 里先试 import、失败就
-    # 用 spec_from_file_location 找文件），所以必须作为数据文件打进来。
+    # machine_sg350h 里 `import sg350h_telnet`，靠 datas 解包才能 import 到。
     ("sg350h_telnet.py", "."),
     # machine_*.py 是各机型的刷机动作（贝尔/烽火/星网锐捷各一个类）。
-    # flash.py 的 get_machine() 用 _load_sibling() 从磁盘加载它们（理由同
-    # ttl_rescue.py：spec_from_file_location 拿不到 PYZ 里的模块）。
-    # 以后新增机型，这里也要同步加一行，否则运行时报「找不到 machine_xxx.py」。
+    # flash.py 的 get_machine() 用普通 __import__ 加载。
+    # 以后新增机型，这里也要同步加一行，否则运行时报 ModuleNotFoundError。
     ("machine_base.py", "."),
     ("machine_bel.py", "."),
     ("machine_fh.py", "."),
@@ -135,8 +144,11 @@ for _sg in ("mtd7.bin", "sg350h过渡固件.itb.bin"):
     if os.path.isfile(_sg):
         datas.append((_sg, "."))
 
-# flash.py 动态加载 → 它内部的 import 必须手工声明。
-# 下面这些是 flash.py 实际用到的模块（stdlib 里 PyInstaller 不一定全收）。
+# 运行时才 import 的第三方库靠这里声明：PyInstaller 顺着 gui.py 静态分析，
+# 只能看到 gui.py 自己 import 的东西；flash.py / machine_*.py 是运行时
+# （datas 解包后）才 import 的，它们内部的 import 静态分析看不到。
+# 这个名单不必精确 —— 多列无害，漏列会在 exe 里报 ModuleNotFoundError
+# （self_test() 会把这类问题抓出来，CI 每次打包后都跑）。
 FLASH_HIDDEN = [
     "telnetlib3",
     "telnetlib3.telnetlib",
@@ -183,18 +195,24 @@ FLASH_HIDDEN = [
     "serial",
     "serial.tools",
     "serial.tools.list_ports",
-    # 延迟 import 的本地模块
+    # 延迟 import 的本地模块（flash.py / machine_*.py 里用到；它们自己也是
+    # datas 解包出来的，静态分析追不到）
     "models",
     "serial_shell",
     "fhtool",
-    # TTL / XMODEM 救砖：flash.py --mode ttl 里 import ttl_rescue；
-    # nandcheck 是 check_nand_ecc_compat 里 import 的。两个都是延迟导入，
-    # 静态分析看不到。（ttl_rescue.py / nandcheck.py 同时也进了上面的 datas：
-    # 救砖 tab 是直接从磁盘加载 ttl_rescue.py 的，光靠这里编译进去不够。）
+    # TTL / XMODEM 救砖：gui.py 与 flash.py --mode ttl 里都 import ttl_rescue；
+    # nandcheck 是 check_nand_ecc_compat 里 import 的。
+    # （两者同时也进了上面的 datas —— exe 里靠那份解包文件被 import 到。）
     "ttl_rescue",
     "nandcheck",
     # 机型/凭据状态（flash.py 与 gui.py 都 import 它）
     "device",
+    # 机型子类模块：flash.get_machine() 用普通 __import__ 加载它们。
+    # 同样也在上面 datas 里（漏了会 ModuleNotFoundError，self_test 会报）。
+    "machine_base",
+    "machine_bel",
+    "machine_fh",
+    "machine_sg350h",
 ]
 
 a = Analysis(

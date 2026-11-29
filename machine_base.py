@@ -6,8 +6,8 @@
 的私有逻辑，否则改一个机型又要读一遍公共文件，白拆了。
 
 调用约定（改任何 machine_*.py 前先看这三条）：
-  1. **不要 import flash**。gui.py 用 spec_from_file_location 加载 flash.py，
-     模块名没有注册进 sys.modules，所以 import flash 会拿到另一份实例，
+  1. **不要 import flash**。子类拿到的 self.f 是 flash.py 里的一个门面对象
+     （_Facade），不是模块本体；自己再 import flash 会拿到另一份实例，
      配置和打桩全部串掉。
   2. 所有外部名字一律写 self.f.XXX，而且必须**调用时**取。不要写
      "rc = self.f.run_cmd" 这种局部别名：门面每次访问都查 flash 模块的

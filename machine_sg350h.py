@@ -6,8 +6,8 @@
 
 **两条硬规矩**（违反会静默出错）：
 
-1. 不要在这里 `import flash`。gui.py 是用 spec_from_file_location 单独加载
-   flash.py 的，`import flash` 会拿到另一份实例，配置就串了。
+1. 不要在这里 `import flash`。子类拿到的 self.f 是 flash.py 里的门面对象
+   （_Facade），不是模块本体；自己再 import flash 会拿到另一份实例，配置就串了。
 2. 所有对外部名字的访问都写 `self.f.XXX`，而且必须是**调用时**取 —— 因为
    config.py 会在运行中直接给 flash.XXX 赋值，自检脚本也会 monkey-patch
    flash.XXX 来做打桩。写成局部别名（`rc = self.f.run_cmd`）会让打桩失效。
@@ -37,8 +37,9 @@ class Sg350hMachine(Machine):
         一整个表单（密码还是 AES 加密 + URL 编码的）。细节和踩过的坑都写在
         sg350h_telnet.py 的文档串里，这里只负责接到统一的日志/退出约定上。
 
-        取不到 sg350h_telnet.py 时直接退出 —— 它和 flash.py 一样是运行时用
-        importlib 从程序目录加载的，打包漏带会报 ModuleNotFoundError。
+        取不到 sg350h_telnet.py 时直接退出 —— 它是普通 import 加载的，靠
+        config.ensure_import_path() 把程序目录（exe 同目录优先）放进 sys.path，
+        打包时漏带会报 ModuleNotFoundError。
         """
         if self.f._telnet_probe_open():
             print(f"[✓] 检测到 Telnet 已开启（{self.f.NET.router_ip}:{self.f.NET.telnet_port}），跳过开启步骤。")
@@ -75,34 +76,17 @@ class Sg350hMachine(Machine):
         self.f._TELNET_PROBE["at"] = 0.0
 
     def _load_sg_module(self):
-        """加载 SG350H 后端模块（打包成 exe 后它在解包目录里）。
+        """加载 SG350H 后端模块 sg350h_telnet.py。
 
-        不能简单 `import sg350h_telnet`：打包后的 exe 里源码目录不在 sys.path 上，
-        只有解包目录（sys._MEIPASS）。查找顺序和 find_stock2ubi() 一致 ——
-        **工具目录优先**，用户替换 exe 同目录那份就生效。
+        A 方案（2026-11）之后就是普通 import：config 模块体已经把程序目录
+        （冻结时是 exe 目录 + sys._MEIPASS，且 exe 目录优先）插进 sys.path，
+        所以源码跑、命令行跑、打包成 exe 跑都能找到，用户把新版
+        sg350h_telnet.py 丢在 exe 同目录也照样生效。
+        以前这里有一整套「roots 挨个找 .py + spec_from_file_location」的样板，
+        已删除。
         """
-        try:
-            import sg350h_telnet as mod   # 源码目录直接 import（开发/命令行）
-            return mod
-        except ImportError:
-            pass
-        import importlib.util
-        roots = []
-        if getattr(sys, "frozen", False):
-            roots.append(os.path.dirname(os.path.abspath(sys.executable)))
-            _mp = getattr(sys, "_MEIPASS", None)
-            if _mp:
-                roots.append(_mp)
-        roots.append(os.path.dirname(os.path.abspath(self.f.__file__)))
-        roots.append(os.getcwd())
-        for root in roots:
-            cand = os.path.join(root, "sg350h_telnet.py")
-            if os.path.isfile(cand):
-                spec = importlib.util.spec_from_file_location("sg350h_telnet", cand)
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-        raise FileNotFoundError("找不到 sg350h_telnet.py（应与程序放在一起）")
+        import sg350h_telnet as mod
+        return mod
 
     def _collect_sg_info(self, tn, info):
         """补齐星网锐捷 SG350H 的设备身份（型号 / SN / 版本 / MAC）。
