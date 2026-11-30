@@ -97,3 +97,5 @@ sg350h过渡固件.itb.bin
 
 # 同理，用户自己 sysupgrade 的正式固件也不入库
 ZWRT-Beta-*-star_sg350h-squashfs-sysupgrade.bin
+# 视频制作文档（内部交接用，含分镜脚本，不入库 —— 需要时从本地拿）
+VIDEO_BRIEF.md

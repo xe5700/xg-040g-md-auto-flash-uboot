@@ -234,7 +234,7 @@ EXPECTED_SHA512 = "5d46e47c40967fcb0955c42e09ce2e610cf57059c33a62eb959ee1f534f86
 # 刷入 tcboot 后**直接变砖**，只能拆机接串口进 XMODEM 救砖。
 #
 # ## 根因是芯片就不是同一颗（这条最能解释为什么必砖）
-#   MD / XG-140G-MD : econet **EN7581**（tcboot.bin 就是给它编的）
+#   MD / XG-140G-MD : econet **AN7581**（tcboot.bin 就是给它编的）
 #   MF / TF         : **AN7583**  ← 芯片代次不同，U-Boot 二进制根本不通用
 # 证据：用户提供的 MF 整机备份 all.bin 里 `AN7583` 出现 35 次
 # （`AN7583_XPON_PMA`、`AN7583_SERDES` 等），`en7581` 一次都没有。
