@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+    #!/usr/bin/env python3
 """邪恶的光猫刷机工具箱 · 图形界面
 
 只用 Python 标准库 tkinter，不需要额外安装依赖（Windows 版 exe 也是这套）。
@@ -2260,7 +2260,8 @@ class App:
                 "最后一步要登录 telnet：会先把 so 复制到 /var 再下载，\n"
                 "下完立刻删除临时副本。telnet 登不上就跳过，其余照常。\n\n"
                 "⚠️ 包里有 MAC、PON SN、整机 SN、telnet 密码哈希，\n"
-                "   可能还有 Wi-Fi 密码等配置。只发给作者，不要公开贴到论坛。\n\n"
+                "   可能还有 Wi-Fi 密码等配置。如果你以前设置过WIFI的话建议只发给作者，不要公开贴到论坛。\n\n"
+                "   新买的光猫这些数据公开其实问题不大。\n\n"
                 "确定开始吗？"):
             self.log_line("[*] 已取消。\n")
             return
