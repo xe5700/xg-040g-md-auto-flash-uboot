@@ -152,6 +152,12 @@ DEFAULTS = {
         "super_password": "aDm8H%MdA",
         # telnet 登录密码（账号固定 CMCCAdmin，su 到 root 用同一个密码）
         "telnet_password": "aDm8H%MdA",
+        # 过渡系统固件（ZWRT 的 initramfs.itb，本工具靠它把设备带进内存系统）。
+        # 原文件名 immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb
+        # 太长，让用户复制过来改个短名；只写文件名时按
+        # 「exe 目录 → 解包目录 → 本模块目录 → 当前目录」找，
+        # 写相对/绝对路径就只按那个路径找（见 find_hx5_file）。
+        "transition_file": "hx5过渡固件.itb.bin",
     },
     "serial": {
         # TTL 串口（拆机接线）：走这条路时不需要 Telnet / FTP / 超级密码，
@@ -399,6 +405,7 @@ def hx5_defaults(model=None):
         "super_username": m.super_user,
         "super_password": m.super_password,
         "telnet_password": m.telnet_password,
+        "transition_file": "hx5过渡固件.itb.bin",
     }
 
 
@@ -417,9 +424,14 @@ def apply_hx5_to_flash(cfg, flash):
         "super_password": cfg.get("hx5", "super_password", fallback="").strip(),
         "telnet_password": cfg.get("hx5", "telnet_password", fallback="").strip(),
     })
-    # 这台机器既没有 FTP 也不需要（su root 只要密码），刷机还没做。
+    # 这台机器既没有 FTP 也不需要（su root 只要密码）。
     flash.AUTO_ENABLE_TELNET = True
     flash.AUTO_ENABLE_FTP = False
+    # 过渡固件文件名/路径：留空就沿用 flash.py 的默认值，绝不写成空串
+    # （空串会让 find_hx5_file 去 stat 一个目录，报出莫名其妙的错误）。
+    val = cfg.get("hx5", "transition_file", fallback="").strip()
+    if val:
+        flash.HX5_TRANSITION_FILE = val
     return m
 
 

@@ -20,8 +20,11 @@ NAND，`/proc/mtd` 逐字节一致），但**固件不通用**，开 Telnet 的�
    会 monkey-patch flash.XXX 做打桩，写成局部别名会让打桩失效。
 """
 
+import hashlib
+import os
 import re
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -296,3 +299,480 @@ class Hx5Machine(Machine):
             info["ModelNameFromProfile"] = (
                 getattr(self.f.PROFILE.model, "name", "")
                 or self.f.PROFILE.model.key)
+
+    # ==== 刷机：把过渡系统写进 A 槽 mtd3 ==============================
+    #
+    # 为什么能这么做（原理与 SG350H 相同，官方 ZWRT 文档走的是 TTL+TFTP）：
+    #   · 原厂 zxboot 是双槽：BootImageNum=0 时先试 A 槽 kernel0(mtd3)，
+    #     起不来会自动退回 B 槽 kernel1(mtd6) 的原厂内核；
+    #   · 过渡系统是 initramfs，整个跑在内存里，重启就没了；
+    #   · 全过程不碰 mtd1(boot/U-Boot)、mtd2(parameter tags)、
+    #     mtd7(others 里的 ZXICVID)、mtd14(光模块校准)，
+    #     所以最坏情况只是「重启回到原厂系统」，不是砖。
+    #
+    # **和 SG350H 的两处关键差异，别照抄那边的代码：**
+    #
+    #   1. HX5 原厂实测 BootImageNum 就是 0x00000000（本来就在 A 槽），
+    #      所以正常情况根本不改 mtd7；
+    #   2. HX5 的 mtd7 头部比 SG350H 少三个字段（没有 MlUpCloseState /
+    #      Image0Status / Image1Status），**绝对不能拿 sg350h-mtd7.bin
+    #      写进 HX5**。真需要改槽号时就地改设备自己那份的两个字段。
+
+    def find_hx5_file(self, filename):
+        """按「exe 同目录 → _MEIPASS → 本模块目录 → 当前目录」找刷机文件。
+
+        参数可以是裸文件名，也可以是带路径的（用户把文件放在别处时，
+        config.ini 里直接写绝对路径就行）。带路径时先按原样找。
+        """
+        name = (filename or "").strip()
+        if not name:
+            return ""
+        if os.path.isabs(name) or os.sep in name or (os.altsep and os.altsep in name):
+            if os.path.isfile(name):
+                return name
+            name = os.path.basename(name)
+        cands = []
+        exe_dir = os.path.dirname(os.path.abspath(sys.argv[0] or "."))
+        cands.append(exe_dir)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cands.append(meipass)
+        cands.append(os.path.dirname(os.path.abspath(self.f.__file__)))
+        cands.append(os.getcwd())
+        for d in cands:
+            p = os.path.join(d, name)
+            if os.path.isfile(p):
+                return p
+        return ""
+
+    def _hx5_ascii_copy(self, src, ascii_name):
+        """把（可能是中文名的）文件复制成纯 ASCII 名，放进临时目录。
+
+        为什么要复制：HTTP 服务器按 URL 取文件，中文名要 URL 编码，
+        busybox 的 curl 那边对 `%E8%BF%87...` 这种转义在各版本上表现不一致
+        （实测有的版本直接把文件名当字面量）。复制成 ASCII 名最省事。
+        """
+        import shutil
+        import tempfile
+        tmpdir = tempfile.mkdtemp(prefix="hx5_")
+        dst = os.path.join(tmpdir, ascii_name)
+        shutil.copyfile(src, dst)
+        return tmpdir, dst
+
+    def _hx5_file_size(self, tn, remote_path):
+        """返回设备上某文件的字节数；读不到返回 -1。"""
+        out = self.f.run_cmd(tn, f"wc -c < {remote_path} 2>/dev/null", timeout=30)
+        m = re.search(r"\b(\d{2,})\b", out)
+        return int(m.group(1)) if m else -1
+
+    def _hx5_upload(self, tn, local_ip, srv_port, url_name, remote_path,
+                    expect_size, timeout=900):
+        """让设备用 curl 把主机上的文件下到 remote_path，并核对字节数。"""
+        print(f"[*] 上传到设备: {remote_path}（{expect_size} 字节）...")
+        if not self.f.device_has_curl(tn):
+            print("[!] 设备上没有 curl，无法用 HTTP 方式上传。")
+            return False
+        self.f.drain(tn)   # 先排空：残留的 `~ $` 会让等待立刻返回空输出
+        tn.write(f"curl -s -o {remote_path} "
+                 f"http://{local_ip}:{srv_port}/{url_name}\n".encode())
+        if not self.f.wait_shell_prompt(tn, timeout=timeout):
+            print("[!] 下载超时。")
+            self.f.firewall_help(srv_port, local_ip, reason="上传刷机文件时设备没连上来。")
+            return False
+        got = self._hx5_file_size(tn, remote_path)
+        if got != expect_size:
+            print(f"[!] 设备上的文件大小不符：收到 {got}，期望 {expect_size}。")
+            print("[!] 未向任何分区写入数据，设备状态未改变。")
+            return False
+        print(f"[✓] 上传完成（{got} 字节）")
+        return True
+
+    def _hx5_read_boot_slot(self, tn):
+        """读 mtd7 头部的 BootImageNum，返回 (槽号, 头行, flag_type 文本)。
+
+        0 = 优先 A 槽 mtd3，1 = 优先 B 槽 mtd6，读不到返回 (None, "", "")。
+        """
+        head = ""
+        for cmd in ("strings /dev/mtd7 2>/dev/null | head -3",
+                    "dd if=/dev/mtd7 bs=512 count=1 2>/dev/null "
+                    "| tr -c '[:print:]' '\\n' | head -3"):
+            out = self.f.run_cmd(tn, cmd, timeout=30)
+            m = re.search(r"BootImageNum=(0x[0-9a-fA-F]+|\d+)", out)
+            if m:
+                head = out.strip()
+                raw = m.group(1)
+                slot = None
+                try:
+                    slot = int(raw, 16) if raw.lower().startswith("0x") \
+                        else int(raw.lstrip("0") or "0", 10)
+                except ValueError:
+                    slot = None
+                flag = ""
+                fout = self.f.run_cmd(tn, "cat /tagparam/flag_type 2>/dev/null",
+                                      timeout=20)
+                if fout.strip():
+                    flag = fout.strip()
+                return slot, head, flag
+        return None, head, ""
+
+    def hx5_ensure_boot_slot(self, tn, local_ip):
+        """确认启动槽。HX5 正常就是 A 槽，所以这一步通常什么都不做。
+
+        返回 (可以继续?, 是否改动过 mtd7)。
+        """
+        print("\n" + "-" * 56)
+        print("[*] 确认启动槽（mtd7 头部的 BootImageNum）")
+        print("-" * 56)
+        slot, head, flag = self.f._hx5_read_boot_slot(tn)
+        if head:
+            print(f"    {head}")
+        if flag:
+            print(f"    /tagparam/flag_type: {flag}"
+                  f"（这里的 current 是状态计数，不是槽号）")
+
+        if slot is None:
+            print("[!] 读不出 BootImageNum，为安全起见不继续。")
+            print("[!] 请先手动确认：strings /dev/mtd7 | grep BootImageNum")
+            return False, False
+
+        if slot == 0:
+            print("[✓] BootImageNum=0x00000000：设备本来就从 A 槽启动，"
+                  "不需要改 mtd7。")
+            return True, False
+
+        if slot != 1:
+            print(f"[!] BootImageNum=0x{slot:x} 不是预期的 0 或 1，为安全起见不继续。")
+            return False, False
+
+        print("[!] BootImageNum=0x00000001：这台设备之前被切到 B 槽。")
+        print("[!] 不改成 A 槽的话，重启会进 B 槽原厂系统，进不了过渡系统。")
+        print("[*] 就地改设备自己那份 mtd7 头（只碰第一个 128 KiB 擦除块），")
+        print("    不用 sg350h-mtd7.bin —— HX5 的头部字段比 SG350H 少三个，")
+        print("    拿 SG350H 那份写进来会破坏未知字段。")
+        return self._hx5_patch_slot(tn, local_ip)
+
+    def _hx5_patch_slot(self, tn, local_ip):
+        """把 mtd7 头里的 BootImageNum / LastBooting 就地改成 0。
+
+        做法：读出第一个擦除块（128 KiB）→ 主机上改两个 ASCII 字段 →
+        传回去 → flash_erase 只擦第 0 块 → nandwrite -s 0 写回 →
+        回读比对。整片 6 MiB 的其它内容（含 0x400000 处的 ZXICVID）
+        一个字节都不动。
+        """
+        head_bytes = self.f.HX5_MTD7_HEAD_BYTES
+        dev_head = "/tmp/hx5_mtd7_head.bin"
+        orig_sha = None
+        tmpdir = ""
+        try:
+            # 1) 先取一份原样到设备 /tmp（回滚用）
+            print(f"[*] 读取 mtd7 前 {head_bytes} 字节 ...")
+            out = self.f.run_cmd(
+                tn, f"dd if=/dev/mtd{self.f.HX5_MTD7_MTD} of={dev_head} "
+                    f"bs=4096 count={head_bytes // 4096} 2>&1 | tail -1; "
+                    f"echo DD_RC=$?", timeout=120)
+            if "DD_RC=0" not in out:
+                print(f"[!] 读取 mtd7 失败：{out.strip()[-200:]}")
+                return False, False
+            got = self._hx5_file_size(tn, dev_head)
+            if got != head_bytes:
+                print(f"[!] 备份大小不符（{got}，应为 {head_bytes}），不继续。")
+                return False, False
+            out = self.f.run_cmd(tn, f"sha256sum {dev_head}", timeout=60)
+            m = re.search(r"\b([0-9a-f]{64})\b", out)
+            orig_sha = m.group(1) if m else None
+            print(f"[✓] 已留存原 mtd7 头部（{got} 字节"
+                  f"{'，sha256 ' + orig_sha if orig_sha else ''}）")
+
+            # 2) 把这 128 KiB 拉回主机
+            tmpdir = tempfile.mkdtemp(prefix="hx5_slot_")
+            with self.f.start_temp_server(serve_dir=tmpdir, recv_dir=tmpdir,
+                                          local_ip=local_ip,
+                                          allow_ip=self.f.NET.router_ip) as srv:
+                print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
+                self.f.drain(tn)
+                tn.write(f"dd if={dev_head} bs=4096 2>/dev/null | "
+                         f"curl -s -T - http://{local_ip}:{srv.port}/mtd7_head.bin\n"
+                         .encode())
+                if not self.f.wait_shell_prompt(tn, timeout=180):
+                    print("[!] 拉取 mtd7 头部超时。")
+                    return False, False
+                local_head = os.path.join(tmpdir, "mtd7_head.bin")
+                if not os.path.isfile(local_head) or \
+                        os.path.getsize(local_head) != head_bytes:
+                    print("[!] 主机没收到完整的 128 KiB，不继续。")
+                    return False, False
+
+                raw = open(local_head, "rb").read()
+                patched = re.sub(rb"BootImageNum=0x[0-9a-fA-F]+",
+                                 b"BootImageNum=0x00000000", raw, count=1)
+                patched = re.sub(rb"LastBooting=0x[0-9a-fA-F]+",
+                                 b"LastBooting=0x00000000", patched, count=1)
+                if patched == raw:
+                    print("[!] 没能在头部找到 BootImageNum 字段，不继续。")
+                    return False, False
+                dst = os.path.join(tmpdir, "mtd7_head_new.bin")
+                open(dst, "wb").write(patched)
+                new_sha = hashlib.sha256(patched).hexdigest()
+                print(f"[✓] 已改好头部（{new_sha}）")
+
+                if not self._hx5_upload(tn, local_ip, srv.port, "mtd7_head_new.bin",
+                                        "/tmp/hx5_mtd7_new.bin", head_bytes,
+                                        timeout=180):
+                    return False, False
+            # 3) 校验传上去的内容
+            out = self.f.run_cmd(tn, "sha256sum /tmp/hx5_mtd7_new.bin", timeout=60)
+            m = re.search(r"\b([0-9a-f]{64})\b", out)
+            if not m or m.group(1) != new_sha:
+                print(f"[!] 设备上的新头部校验失败（{m.group(1) if m else '无输出'}）")
+                print("[!] 未擦除、未写入任何分区。")
+                return False, False
+
+            # 4) 只擦第 0 个擦除块，再按偏移写回
+            print(f"[*] flash_erase /dev/mtd{self.f.HX5_MTD7_MTD} 0 1 ...")
+            out = self.f.run_cmd(
+                tn, f"flash_erase /dev/mtd{self.f.HX5_MTD7_MTD} 0 1; echo ERASE_RC=$?",
+                timeout=180)
+            if "ERASE_RC=0" not in out:
+                print(f"[!] 擦除第 0 块失败：{out.strip()[-200:]}")
+                print("[!] 若提示找不到 flash_erase，请改用 TTL 恢复。")
+                return False, False
+            print(f"[*] nandwrite -s 0 -p /dev/mtd{self.f.HX5_MTD7_MTD} ...")
+            out = self.f.run_cmd(
+                tn, f"nandwrite -s 0 -p /dev/mtd{self.f.HX5_MTD7_MTD} "
+                    f"/tmp/hx5_mtd7_new.bin; echo WRITE_RC=$?", timeout=300)
+            if "WRITE_RC=0" not in out:
+                print(f"[!] 写回头部失败：{out.strip()[-300:]}")
+                self._hx5_restore_slot(tn, dev_head, orig_sha)
+                return False, False
+
+            # 5) 回读比对
+            self.f.run_cmd(tn, "sync", timeout=60)
+            out = self.f.run_cmd(
+                tn, f"dd if=/dev/mtd{self.f.HX5_MTD7_MTD} bs=4096 "
+                    f"count={head_bytes // 4096} 2>/dev/null | sha256sum", timeout=180)
+            m = re.search(r"\b([0-9a-f]{64})\b", out)
+            if not m or m.group(1) != new_sha:
+                print(f"[!] 回读不符（{m.group(1) if m else '无输出'}），回滚 ...")
+                self._hx5_restore_slot(tn, dev_head, orig_sha)
+                return False, False
+            print("[✓] mtd7 头部已改好，启动槽指回 A 槽。")
+            self.f.run_cmd(tn, "rm -f /tmp/hx5_mtd7_new.bin", timeout=30)
+            return True, True
+        finally:
+            if tmpdir:
+                import shutil
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def _hx5_restore_slot(self, tn, dev_head, orig_sha):
+        """把原样的 mtd7 头部写回去（回滚）。"""
+        if not orig_sha:
+            print("[!] 没有原头部哈希，无法自动回滚。请接 TTL 处理。")
+            return False
+        print("[*] 回滚 mtd7 头部 ...")
+        out = self.f.run_cmd(
+            tn, f"flash_erase /dev/mtd{self.f.HX5_MTD7_MTD} 0 1; echo ERASE_RC=$?",
+            timeout=180)
+        if "ERASE_RC=0" not in out:
+            print(f"[!] 回滚擦除失败：{out.strip()[-200:]}")
+            return False
+        out = self.f.run_cmd(
+            tn, f"nandwrite -s 0 -p /dev/mtd{self.f.HX5_MTD7_MTD} {dev_head}; "
+                f"echo WRITE_RC=$?", timeout=300)
+        if "WRITE_RC=0" not in out:
+            print(f"[!] 回滚写入失败：{out.strip()[-200:]}")
+            return False
+        self.f.run_cmd(tn, "sync", timeout=60)
+        out = self.f.run_cmd(
+            tn, f"dd if=/dev/mtd{self.f.HX5_MTD7_MTD} bs=4096 "
+                f"count={self.f.HX5_MTD7_HEAD_BYTES // 4096} 2>/dev/null | sha256sum",
+            timeout=180)
+        m = re.search(r"\b([0-9a-f]{64})\b", out)
+        if not m or m.group(1) != orig_sha:
+            print(f"[!] 回滚后校验不符（{m.group(1) if m else '无输出'}），请接 TTL。")
+            return False
+        print("[✓] 已回滚：mtd7 头部恢复原状。")
+        return True
+
+    def _hx5_check_payload(self, path):
+        """检查过渡固件像不像 ZWRT 给 HX5 出的 initramfs.itb。
+
+        返回 (ok, 说明)。判据故意宽松一点：设备要的是 FIT（d00dfeed），
+        而 ZTE 那套镜像通常还在最前面套一层 16 字节的 `99..44..55..aa`
+        头（SG350H 那份就是这样）。所以只要有 FIT 魔数就放行，
+        头部长什么样只用来提示。
+        """
+        size = os.path.getsize(path)
+        with open(path, "rb") as fp:
+            head = fp.read(16)
+            body = fp.read(0x100000 - 16)
+        blob = head + body
+        has_fit = self.f.HX5_FIT_MAGIC in blob
+        has_prefix = head == self.f.HX5_TRANSITION_MAGIC
+        if not has_fit:
+            return False, ("文件前 1 MiB 里找不到 FIT 魔数 d0 0d fe ed，"
+                           "这不像 ZWRT 的 initramfs.itb，拒绝写入。")
+        if has_prefix:
+            note = "带原厂 16 字节头"
+        else:
+            note = "没有原厂 16 字节头（只剩 FIT），bootm 可能要靠默认配置"
+        return True, f"{size} 字节 / {size / 1048576:.2f} MiB，{note}"
+
+    def hx5_flash_transition(self, tn, local_ip):
+        """把过渡系统（initramfs）写进 A 槽 mtd3。
+
+        只写这一个分区：B 槽 mtd6 的原厂内核一个字节都不动，所以即使这张
+        过渡系统起不来，zxboot 也会自动退回原厂系统。
+        """
+        print("\n" + "-" * 56)
+        print(f"[*] 刷过渡系统到 mtd{self.f.HX5_TRANSITION_MTD}（A 槽 kernel0）")
+        print("-" * 56)
+
+        path = self.f.find_hx5_file(self.f.HX5_TRANSITION_FILE)
+        if not path:
+            print(f"[!] 找不到过渡固件 {self.f.HX5_TRANSITION_FILE}")
+            print("[!] 请把 ZWRT 的 "
+                  "immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb")
+            print(f"    复制到本工具同目录并改名为 {self.f.HX5_TRANSITION_FILE}")
+            print("    （也可以在 config.ini 的 [hx5] transition_file 里写绝对路径）")
+            return False
+
+        ok, note = self._hx5_check_payload(path)
+        if not ok:
+            print(f"[!] {note}")
+            return False
+
+        size = os.path.getsize(path)
+        part_size = self.f.MTD_SIZES.get(self.f.HX5_TRANSITION_MTD)
+        if part_size and size > part_size:
+            print(f"[!] 固件 {size} 字节 > mtd{self.f.HX5_TRANSITION_MTD} "
+                  f"容量 {part_size} 字节，放不下。")
+            return False
+
+        print(f"    文件: {os.path.basename(path)}（{note}）")
+        print(f"    目标: /dev/mtd{self.f.HX5_TRANSITION_MTD}（A 槽，{part_size} 字节）")
+        print(f"    B 槽 /dev/mtd{self.f.HX5_TRANSITION_MTD + 3}（原厂内核）不会被改动。")
+
+        expected_sha = self.f._sha256sum(path)
+        tmpdir, _copy = self._hx5_ascii_copy(path, "hx5_initramfs.bin")
+        try:
+            with self.f.start_temp_server(serve_dir=tmpdir, recv_dir=tmpdir,
+                                          local_ip=local_ip,
+                                          allow_ip=self.f.NET.router_ip) as srv:
+                print(f"[*] 主机临时 HTTP 服务器: http://{local_ip}:{srv.port}")
+                ok, _ = self.f.probe_host_reachable(tn, local_ip, srv.port)
+                if not ok:
+                    print("[!] 设备连不上这个地址，先不写入。")
+                    self.f.firewall_help(srv.port, local_ip)
+                    return False
+                free = self.f.run_cmd(tn, "df -k /tmp | tail -n 1", timeout=30)
+                if free.strip():
+                    print(f"    设备 /tmp: {free.strip()}")
+                if not self._hx5_upload(tn, local_ip, srv.port, "hx5_initramfs.bin",
+                                        self.f.HX5_TRANSITION_REMOTE, size,
+                                        timeout=900):
+                    return False
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+        print("[*] 校验设备上的文件 ...")
+        out = self.f.run_cmd(tn, f"sha256sum {self.f.HX5_TRANSITION_REMOTE}",
+                             timeout=600)
+        m = re.search(r"\b([0-9a-f]{64})\b", out)
+        if not m or m.group(1) != expected_sha:
+            print(f"[!] 设备上的文件校验失败（{m.group(1) if m else '无输出'}）")
+            print("[!] 未擦除、未写入任何分区。")
+            return False
+        print("[✓] 校验通过（传输过程没有损坏）")
+
+        print(f"[*] flash_eraseall /dev/mtd{self.f.HX5_TRANSITION_MTD} ...（32 MiB，慢）")
+        out = self.f.run_cmd(
+            tn, f"flash_eraseall /dev/mtd{self.f.HX5_TRANSITION_MTD}; echo ERASE_RC=$?",
+            timeout=600)
+        if "ERASE_RC=0" not in out:
+            print(f"[!] 擦除失败：{out.strip()[-300:]}")
+            print("[!] A 槽现在可能是空的：重跑本工具即可，B 槽原厂还在。")
+            return False
+
+        print(f"[*] nandwrite -p /dev/mtd{self.f.HX5_TRANSITION_MTD} ..."
+              f"（请勿断电）")
+        out = self.f.run_cmd(
+            tn, f"nandwrite -p /dev/mtd{self.f.HX5_TRANSITION_MTD} "
+                f"{self.f.HX5_TRANSITION_REMOTE}; echo WRITE_RC=$?", timeout=1800)
+        if "WRITE_RC=0" not in out:
+            print(f"[!] 写入失败：{out.strip()[-300:]}")
+            print("[!] 重跑本工具即可；B 槽原厂内核仍在。")
+            return False
+        print("[✓] 写入完成")
+
+        print(f"[*] 回读 /dev/mtd{self.f.HX5_TRANSITION_MTD} 校验 ...")
+        self.f.run_cmd(tn, "sync", timeout=120)
+        blocks = (size + 4095) // 4096
+        out = self.f.run_cmd(
+            tn, f"dd if=/dev/mtd{self.f.HX5_TRANSITION_MTD} bs=4096 "
+                f"count={blocks} 2>/dev/null | head -c {size} | sha256sum",
+            timeout=900)
+        m = re.search(r"\b([0-9a-f]{64})\b", out)
+        got = m.group(1) if m else None
+        if got != expected_sha:
+            print(f"[!] 回读校验失败：{got or '(无输出)'}")
+            print(f"[!] 期望: {expected_sha}")
+            print("[!] 重跑本工具；仍然不行就接 TTL 恢复。B 槽原厂内核未被改动。")
+            return False
+        print("[✓] mtd3 回读校验通过")
+
+        out = self.f.run_cmd(
+            tn, f"hexdump -C -n 16 /dev/mtd{self.f.HX5_TRANSITION_MTD}", timeout=60)
+        for line in out.strip().splitlines():
+            if re.search(r"[0-9a-f]{2}\s", line):
+                print(f"    {line.strip()}")
+
+        self.f.run_cmd(tn, f"rm -f {self.f.HX5_TRANSITION_REMOTE}", timeout=30)
+        return True
+
+    def hx5_flash_flow(self, tn, local_ip):
+        """HX5 刷机总流程：确认启动槽 → 写过渡系统到 mtd3 → 重启。
+
+        只碰 mtd3（必要时加上 mtd7 的**第一个**擦除块）；
+        mtd1（boot/U-Boot）、mtd2（parameter tags）、mtd14（光模块校准）
+        以及 mtd7 里 0x400000 处的 ZXICVID 全都不会被触碰。
+        """
+        ok, patched = self.f.hx5_ensure_boot_slot(tn, local_ip)
+        if not ok:
+            print("\n[✗] 启动槽没处理好，已中止，未刷写 mtd3。")
+            return False
+
+        if not self.f.hx5_flash_transition(tn, local_ip):
+            print("\n[✗] 过渡系统刷写未完成。")
+            if patched:
+                print("[!] mtd7 头已经被改成 A 槽，而 A 槽这张过渡系统没写成功 ——")
+                print("    下次启动会先试 A 槽、失败后自动退回 B 槽原厂系统。")
+                print("    想彻底恢复原状，重跑本工具；或接 TTL 处理。")
+            return False
+
+        print("\n" + "=" * 56)
+        print("[✓] 过渡系统已写入 A 槽（mtd3）。")
+        print("=" * 56)
+
+        print("\n[*] 重启设备进入过渡系统 ...")
+        print("    （双启动分区 + 原装 U-Boot 未动，重启是安全的；不需要拔电）")
+        try:
+            self.f.run_cmd(tn, "sync", timeout=120)
+            tn.write(b"reboot\n")
+            time.sleep(1)
+        except Exception as e:  # noqa: BLE001
+            print(f"[!] 发送 reboot 失败（{e!r}），请手动重启设备。")
+
+        print("\n下一步（本工具不代做）：")
+        print("  1. 设备重启后过渡系统跑在内存里，等 1~2 分钟，")
+        print("     浏览器打开 http://192.168.1.1/（root，无密码）")
+        print("  2. 在过渡系统里 sysupgrade 刷正式固件：")
+        print("       immortalwrt-zte-zx279133-cmdc_hx5-9salite-squashfs-sysupgrade.bin")
+        print("     命令行：sysupgrade -n /tmp/那个文件")
+        print("     （它会写 kernel1 + 建 211 MiB 跨段 UBI，重启后从 kernel1 起）")
+        print("  3. 重启时串口出现 `search kernel0 image failed` 是正常的：")
+        print("     原厂 zxboot 会自动从 kernel1 启动正式系统。")
+        print("")
+        print("[!] 想回原厂：把 mtd7 头的 BootImageNum 改回 1（或写回备份的")
+        print("    mtd6 原厂分区），本工具不代做。mtd1（U-Boot）从头到尾没被写过。")
+        return True

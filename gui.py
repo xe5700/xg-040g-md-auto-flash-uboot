@@ -1087,14 +1087,20 @@ class App:
           · HX5-9saLite 只要对 /telnet.gch 发一个带 cmd=1 的 GET，连登录都不用。
         把两套提示塞进同一页，用户会分不清哪句话适用于自己的机器。
 
-        这一页只有两件事：开 Telnet、备份。刷机还没做（用户明确说先不做），
-        所以这里没有刷机区，也不放灰按钮 —— 空着比放个点不动的按钮诚实。
+        三件事：开 Telnet、备份、刷过渡系统到 A 槽 mtd3。
+
+        刷机这条路和 SG350H 同源（原厂 zxboot 双槽 + initramfs 过渡系统），
+        但**不用动 mtd7**：HX5 原厂 BootImageNum 本来就是 0（A 槽）。
+        正式的 sysupgrade 仍然要用户自己在过渡系统里做，本工具不代做。
         """
         self._tip_bar(
             outer,
             "用途：CMDC HX5-9saLite 移动智能网关的「一键开启 Telnet」与「备份全部分区」。\n"
             "开 Telnet 走设备自带的 telnet.gch 后门（不需要登录配置页）；"
             "备份走 dd | curl 流式回传到本机，不在设备上留任何临时文件。\n"
+            "刷机同样走 HTTP：把 ZWRT 给 cmdc_hx5-9salite 出的过渡固件放进"
+            "程序目录，本工具把它写进 A 槽 mtd3 后重启进内存系统，"
+            "正式的 sysupgrade 由你在过渡系统里完成。\n"
             "⚠️ 分区布局与星网锐捷 SG350H 完全一致，但**固件不通用** —— "
             "别把 SG350H 的镜像刷到这台机器上；也别忘了先恢复出厂"
             "（按住 reset 30 秒以上，直到指示灯闪 3 次以上）。")
@@ -1136,10 +1142,26 @@ class App:
             row, text="② 备份全部分区", width=22,
             command=lambda: self.run_hx5_mode("backup"))
         self.btn_hx5_backup.pack(side="left", padx=(8, 0))
+        self.btn_hx5_flash = ttk.Button(
+            row, text="③ 刷过渡系统到 mtd3", width=24,
+            command=self.on_hx5_flash, state="disabled")
+        self.btn_hx5_flash.pack(side="left", padx=(8, 0))
         self.hx5_dry_run = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             row, text="只读模式（只探测，不发送开启请求）",
             variable=self.hx5_dry_run).pack(side="left", padx=(10, 0))
+
+        # 刷机闸：和 SG350H 一样，必须自己勾一下才解锁按钮 ——
+        # 刷机是「写分区」，不能让误点就能触发。
+        risk = ttk.Frame(ops)
+        risk.pack(fill="x", pady=(6, 0))
+        self.hx5_allow_flash = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            risk, text="我了解风险，启用刷机功能", variable=self.hx5_allow_flash,
+            command=self.on_toggle_hx5_flash).pack(side="left")
+        ttk.Label(
+            risk, foreground="#666", text="（写 mtd3；重启进过渡系统，之后自己 sysupgrade）"
+        ).pack(side="left", padx=(8, 0))
 
         self._note_box(
             ops,
@@ -1152,7 +1174,7 @@ class App:
             "备份会把 15 个分区全部读出来（合计 512 MiB，其中 mtd0 是 256 MiB 整片镜像）。"
             "每个分区独立校验大小与 SHA256，并写进 device.json；下次遇到同一台设备"
             "（SN 相同）会自动跳过，除非点「强制重新备份」。\n"
-            "本流程只读 /dev/mtd*，不写任何分区。刷机功能还没做。",
+            "备份流程只读 /dev/mtd*，不写任何分区。",
             kind="info").pack(fill="x", pady=(6, 0))
 
         steps = ttk.LabelFrame(
@@ -1181,10 +1203,31 @@ class App:
                  "连同文件清单写进 backup_*/device.json"
         ).pack(anchor="w", pady=(0, 2))
 
+        fsteps = ttk.LabelFrame(
+            outer, text="刷过渡系统时会自动做这些事（只碰 mtd3，必要时碰 mtd7 头）",
+            padding=8)
+        fsteps.pack(fill="x", pady=(10, 0))
+        ttk.Label(
+            fsteps, justify="left", wraplength=940,
+            text="1. 检查过渡固件：前 1 MiB 里必须有 FIT 魔数 d0 0d fe ed"
+                 "（ZWRT 的 initramfs.itb 就有）\n"
+                 "2. 读 mtd7 头部的 BootImageNum：是 0（A 槽）就不动 mtd7 ——"
+                 "HX5 原厂实测就是 0\n"
+                 "3. 万一是 1（被切到 B 槽），只改 mtd7 第一个 128 KiB 擦除块里的"
+                 "两个字段，0x400000 处的 ZXICVID 一个字节都不碰\n"
+                 "4. curl 把固件传到设备 /tmp，核对大小 + SHA256\n"
+                 "5. flash_eraseall /dev/mtd3 → nandwrite → sync → "
+                 "回读 SHA256 比对\n"
+                 "6. 自动重启进过渡系统（mtd1 U-Boot、mtd2 出厂参数、"
+                 "mtd14 光模块校准全程不写）\n"
+                 "7. 过渡系统里 sysupgrade 刷正式固件 —— 这一步要你自己做"
+        ).pack(anchor="w")
+
         ttk.Label(
             outer, foreground="#a50e0e", justify="left", wraplength=940,
-            text="⚠️ 这台机器目前只做了「开 Telnet」和「备份」。"
-                 "刷机（过渡系统 / 正式固件）还没适配，别拿 SG350H 的文件试。"
+            text="⚠️ 过渡系统起不来也不会变砖：原厂 zxboot 会退回 B 槽 mtd6 的"
+                 "原厂内核。但 mtd1（U-Boot）千万别动，动了就真砖了。\n"
+                 "⚠️ 别拿 SG350H 的过渡固件刷这台机器 —— 分区布局一样，固件不通用。"
         ).pack(anchor="w", pady=(8, 0))
 
     def run_hx5_mode(self, mode):
@@ -1202,13 +1245,91 @@ class App:
                 "reboot": False,
                 "force_backup": False,
                 "sg_wan": False,
-                "sg_dry_run": bool(self.hx5_dry_run.get())}
+                "sg_dry_run": False,
+                "hx5_dry_run": bool(self.hx5_dry_run.get())}
         args.update(serial)
         label = {"telnet": "一键开启 Telnet",
                  "backup": "备份全部分区"}[mode]
-        dry = "（只读模式）" if args["sg_dry_run"] else ""
+        dry = "（只读模式）" if args["hx5_dry_run"] else ""
         self.log_line(f"\n{'=' * 56}\n[*] 开始：{label}{dry}"
                       f"（机型：{self.model.short}）\n{'=' * 56}\n")
+        self._run_flash(flash, args)
+
+    def on_toggle_hx5_flash(self):
+        """HX5 刷机闸：勾选才解锁按钮。"""
+        if getattr(self, "btn_hx5_flash", None) is None:
+            return
+        self.btn_hx5_flash.configure(
+            state="normal" if self.hx5_allow_flash.get() else "disabled")
+
+    def on_hx5_flash(self):
+        """点「刷过渡系统」：本机预检 → 确认框 → _run_flash。"""
+        if not self.hx5_allow_flash.get():
+            messagebox.showwarning(
+                "刷机功能未启用", "请先勾选「我了解风险，启用刷机功能」。")
+            return
+        flash = self._prepare()
+        if flash is None:
+            return
+
+        # 本机预检：文件不在/不像 FIT 就别让用户白等一次登录 + 一次备份
+        problems = []
+        try:
+            trans = flash.find_hx5_file(flash.HX5_TRANSITION_FILE)
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("预检失败", f"读取刷机文件时出错：{e}")
+            return
+        if not trans:
+            problems.append(
+                f"找不到过渡固件 {flash.HX5_TRANSITION_FILE}\n"
+                "    （去 ZWRT 下载 immortalwrt-zte-zx279133-cmdc_hx5-9salite-"
+                "initramfs.itb 后改名放进程序目录）")
+        else:
+            size = os.path.getsize(trans)
+            with open(trans, "rb") as fp:
+                blob = fp.read(0x100000)
+            if flash.HX5_FIT_MAGIC not in blob:
+                problems.append(
+                    "过渡固件前 1 MiB 里没有 FIT 魔数 d0 0d fe ed，"
+                    "不像是 cmdc_hx5-9salite 的 initramfs.itb")
+            if size > 32 * 1024 * 1024:
+                problems.append(f"过渡固件 {size} 字节超过 mtd3 的 32 MiB")
+        if problems:
+            messagebox.showerror(
+                "缺少刷机文件",
+                "先处理这些问题：\n\n  · " + "\n  · ".join(problems))
+            return
+
+        if not messagebox.askyesno(
+                "确认刷写过渡系统",
+                "即将写入这台 HX5-9saLite 的分区：\n\n"
+                "  · mtd3（A 槽 kernel0）：写入过渡系统 initramfs\n"
+                "  · mtd7（others）：只有启动槽被切到 B 槽时，"
+                "才改头部的两个字段\n\n"
+                "mtd1（U-Boot）、mtd2（出厂参数）、mtd14（光模块校准）不会被写，"
+                "B 槽 mtd6 的原厂内核也不会动。\n"
+                "写入后程序会自动 sync 并重启，重启后进入过渡系统。\n"
+                "过渡系统起不来时，原厂 zxboot 会退回 B 槽原厂系统。\n\n"
+                "（telnet 会自动开启，备份会在刷机前自动跑一遍）\n\n"
+                "仍要继续吗？"):
+            return
+
+        serial = self._serial_args()
+        if serial is None:
+            return
+        args = {"mode": "flash",
+                "enable_telnet": True,
+                "enable_ftp": False,
+                "yes": True,
+                "reboot": False,
+                "force_backup": False,
+                "sg_wan": False,
+                "sg_dry_run": False,
+                "hx5_dry_run": False}
+        args.update(serial)
+        self.log_line(
+            f"\n{'=' * 56}\n[!] 开始刷写过渡系统到 mtd3"
+            f"（机型：{self.model.short}）\n{'=' * 56}\n")
         self._run_flash(flash, args)
 
     def on_toggle_sg_flash(self):

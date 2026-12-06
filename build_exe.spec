@@ -141,9 +141,13 @@ for _icon in ("icon.png", "icon.ico"):
 # 上游没有这个文件（是设备自己备份出来再手工改的），没地方去拉。
 # 注意 exe 体积：过渡固件 26 MiB，加上去 exe 会到 40 MiB 左右。
 # CI 只校验「不能太小」（<18000000 判失败），没有上限，所以没问题。
-for _sg in ("sg350h-mtd7.bin", "sg350h过渡固件.itb.bin"):
-    if os.path.isfile(_sg):
-        datas.append((_sg, "."))
+#
+# CMDC HX5-9saLite 同理：只要过渡固件（它不改 mtd7，所以没有 mtd7 文件），
+# 用户从 ZWRT 下载后改名放进来即可。
+for _payload in ("sg350h-mtd7.bin", "sg350h过渡固件.itb.bin",
+                 "hx5过渡固件.itb.bin"):
+    if os.path.isfile(_payload):
+        datas.append((_payload, "."))
 
 # 运行时才 import 的第三方库靠这里声明：PyInstaller 顺着 gui.py 静态分析，
 # 只能看到 gui.py 自己 import 的东西；flash.py / machine_*.py 是运行时

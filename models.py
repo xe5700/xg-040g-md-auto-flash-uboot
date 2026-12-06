@@ -252,8 +252,9 @@ MODELS = {
         telnet_enable="backdoor",
         supports_web_telnet=False,
         supports_stock2ubi=False,
-        # 刷机还没做（用户明确「刷机暂时先不做」）。等做了再按 SG350H
-        # 那条 mtd7 启动槽 + mtd3 过渡系统的路子补 family 分支。
+        # 刷机走和 SG350H 一样的「mtd3 过渡系统」路子，但**不改 mtd7**
+        # （原厂 BootImageNum 本来就是 0，见 machine_hx5.hx5_ensure_boot_slot）。
+        # 没有 U-Boot 直写、也不走 stock2ubi。
         supports_uboot_flash=False,
         family="hx5",
         # 关键差异：HX5 的提示符始终是 `~ $`，不是 `#`。备份流程里

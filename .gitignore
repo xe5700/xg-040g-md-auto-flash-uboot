@@ -94,8 +94,11 @@ uboot-bin/
 # 反过来 mtd7.bin 是入库的 —— 6 MiB 里 99.9% 是 0xFF，git 压完只有 6 KB，
 # 而且上游根本没这个文件（是设备备份头改出来的归零版），不带上就没人有。
 sg350h过渡固件.itb.bin
+# HX5-9saLite 的过渡固件同理（ZWRT 的 initramfs.itb，改名后放本机）
+hx5过渡固件.itb.bin
 
 # 同理，用户自己 sysupgrade 的正式固件也不入库
 ZWRT-Beta-*-star_sg350h-squashfs-sysupgrade.bin
+ZWRT-Beta-*-cmdc_hx5-9salite-squashfs-sysupgrade.bin
 # 视频制作文档（内部交接用，含分镜脚本，不入库 —— 需要时从本地拿）
 VIDEO_BRIEF.md

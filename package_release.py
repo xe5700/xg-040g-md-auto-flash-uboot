@@ -8,7 +8,8 @@
 产出（都在 dist 目录下）：
   1. dist/xe-pon-flash-toolkit-v<版本>.zip
      解压即用的完整包：exe + tcboot.bin + an758x-stock2ubi + uboot-bin/
-     + 星网锐捷 SG350H 的 sg350h-mtd7.bin 与过渡固件（存在才带，见 SG_FILES）。
+     + 星网锐捷 SG350H 的 sg350h-mtd7.bin 与过渡固件（存在才带，见 SG_FILES），
+     + CMDC HX5-9saLite 的过渡固件（存在才带，见 HX5_FILES）。
      uboot-bin/ 是 uboot_release.py 下好的 U-Boot 合集（修改版 / 官方版 /
      loong1996 三个子目录），界面的「自动查找」就在 exe 同级的这个目录里找
      FIP，所以跟着 zip 一起发，用户不用自己再去上游 Release 里翻。
@@ -65,7 +66,10 @@ UBOOT_DIR = "uboot-bin"
 # 少一个，界面上「③ 刷过渡系统到 mtd3」就点不动，所以跟着 zip 一起发。
 # 注意：只有这两个。sysupgrade 的正式固件不在这里 —— 那一步在过渡系统里
 # 由用户自己刷，本工具不代做。
+# 刷机时要用的机型固件：存在才打进 zip（拿不到就跳过，别让发版挂掉）。
+# HX5 只有过渡固件 —— 它不改 mtd7，所以没有对应的 mtd7 文件。
 SG_FILES = ("sg350h-mtd7.bin", "sg350h过渡固件.itb.bin")
+HX5_FILES = ("hx5过渡固件.itb.bin",)
 
 RELEASE_DIR = "release"
 
@@ -210,6 +214,7 @@ def main(argv):
     # SG350H 的两个刷机文件是可选的：拿不到就跳过（别让贝尔/烽火用户发版挂掉），
     # 但要在日志里明说，省得有人以为发了完整包。
     sg_files = [f for f in SG_FILES if os.path.isfile(f)]
+    hx5_files = [f for f in HX5_FILES if os.path.isfile(f)]
 
     # 本地用的完整包：解压即用，文件名带版本号
     zip_name = "%s-v%s.zip" % (TOOLKIT, VERSION)
@@ -222,9 +227,10 @@ def main(argv):
             z.write(stock2ubi, STOCK2UBI_LOCAL)
         for full, arc in uboots:
             z.write(full, arc)
-        for f in sg_files:
+        for f in sg_files + hx5_files:
             # 文件名带中文，但这是 zip 内部名字（不是 GitHub 附件名），
-            # zipfile 会自己按 UTF-8 标志位写，解压后 find_sg_file 能直接找到。
+            # zipfile 会自己按 UTF-8 标志位写，解压后 find_sg_file /
+            # find_hx5_file 能直接找到。
             z.write(f, f)
 
     print("已生成 %s（%d 字节）" % (out, os.path.getsize(out)))
@@ -247,6 +253,10 @@ def main(argv):
         if missing_sg:
             print("  （缺少 SG350H 刷机文件：%s —— 解压后「刷过渡系统」按钮会提示缺文件）"
                   % "、".join(missing_sg))
+        missing_hx5 = [f for f in HX5_FILES if f not in hx5_files]
+        if missing_hx5:
+            print("  （缺少 HX5 刷机文件：%s —— 解压后 HX5 页「刷过渡系统」会提示缺文件）"
+                  % "、".join(missing_hx5))
 
     # 给 Release 用的 ASCII 名副本，带版本号。
     # 先整个清掉，免得上次的残留被 CI 的 dist/release/* 一起传上去。

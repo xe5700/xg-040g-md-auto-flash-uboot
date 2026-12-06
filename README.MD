@@ -36,9 +36,9 @@ python3 gui.py
 
 ![星网锐捷 SG350H tab](应用截图-SG350H.png)
 
-第四个 tab（CMDC HX5-9saLite 移动版）—— 同样是 **一键开启 Telnet** 和
-**备份全部分区**，但开 Telnet 走的是设备自带的 `telnet.gch` 后门（一个
-GET，连登录都不用）；刷机还没适配：
+第四个 tab（CMDC HX5-9saLite 移动版）—— **一键开启 Telnet**、
+**备份全部分区**、**刷过渡系统到 mtd3**。开 Telnet 走设备自带的
+`telnet.gch` 后门（一个 GET，连登录都不用）：
 
 ![CMDC HX5-9saLite tab](应用截图-HX5.png)
 
@@ -615,10 +615,10 @@ HG5585F CT 用的是 **SPI NAND**，不是 eMMC、也不是 NOR。真机上
 这台机器跟上面两家都不一样：**它连「开 telnet」这一步都要跟网页里的加密表单
 打交道**，但好处是走的是标准配置页，不需要 FTP、不需要 su、也不用解固件。
 
-先说清楚当前能做什么：**一键开启 Telnet** 和 **备份全部分区**。刷机还没
-适配，界面上也没有对应的按钮（不做假按钮）。设备上的 telnet 登录权限是
-`uid=108(csp)`，**不是 root**，但 `su root` 用网页超级密码就能提权——备份流程
-依赖这一步。
+这台机器能做三件事：**一键开启 Telnet**、**备份全部分区**、
+**刷过渡系统到 mtd3**（三步在界面上是 ①②③，按顺序来）。设备上的 telnet
+登录权限是 `uid=108(csp)`，**不是 root**，但 `su root` 用网页超级密码就能
+提权——备份和刷机都依赖这一步。
 
 ### 机器与凭据
 
@@ -859,9 +859,10 @@ python3 flash.py --model sg350h --mode flash     # 会先自动备份，再刷 m
 界面：第四个 tab，填好四项（光猫地址、网页超级账号/密码、telnet 密码），
 点「① 一键开启 Telnet」或「② 备份全部分区」。
 
-> **这一版只做两件事：开 Telnet、备份。** 刷机（过渡系统 / 正式固件）还没
-> 适配 —— 分区布局与 SG350H 逐字节一致，但**固件不通用**，别拿 SG350H 的
-> 镜像往这台机器上刷。
+> 做三件事：**开 Telnet、备份全部分区、刷过渡系统到 mtd3**。分区布局与
+> SG350H 逐字节一致，但**固件不通用** —— 别拿 SG350H 的镜像往这台机器上刷。
+> 最后一步「在过渡系统里 sysupgrade 刷正式固件」本工具**不代劳**（要你自己
+> 下固件、自己敲一条命令，原因见下面那节）。
 
 ### 硬件：和 SG350H 是同一套
 
@@ -914,8 +915,65 @@ Telnet 又变回关闭，下次操作前要重新点一次。同理，别指望�
 ```bash
 python3 flash.py --model hx5 --mode telnet    # 只开 Telnet
 python3 flash.py --model hx5 --mode backup    # 开 Telnet + 备份 15 个分区
+python3 flash.py --model hx5 --mode flash     # 开 Telnet + 备份 + 刷过渡系统到 mtd3
 python3 flash.py --model hx5 --mode backup --sg-dry-run   # 开 Telnet 那步只打印不发送
 ```
+
+### 刷过渡系统到 mtd3（第三个按钮）
+
+和 SG350H 那套是同一个思路：**把 initramfs 写进 A 槽 kernel0（mtd3），重启进
+内存系统，再在里面 sysupgrade 刷正式固件**。原装 U-Boot 不动、B 槽原厂内核
+不动，所以「刷失败了也只是重启回原厂系统」，不是砖。
+
+**需要你自己准备的文件**：一个 `hx5过渡固件.itb.bin`，放在程序同目录。
+它来自 ZWRT 的 CI 产物 `immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb`
+（改个名就行）。文件名/路径可以在 `config.ini` 的 `[hx5]` 段里改
+（`transition_file =`），写绝对路径也可以。
+
+> 顺带一句：ZWRT 仓库**没有 Release**，固件都是 CI 的 artifact。所以本工具
+> 不可能帮你下载，也不该替你去下 —— 刷机固件从哪来、是不是给这台机器的，
+> 得你自己负责。
+
+程序会依次核对（任何一步不符就停，不会硬写）：
+
+1. **启动槽**：读 mtd7 头部的 `BootImageNum`。`0` = 本来就在 A 槽，直接往下
+   走、**一个字节都不碰 mtd7**；`1` = 之前被切到过 B 槽，先把 mtd7 的**第一个
+   128 KiB 擦除块**读出来、在主机上把 `BootImageNum`/`LastBooting` 改成 0、
+   再写回去；读不出或者是别的值 → 中止（不猜）。
+2. **固件体检**：前 1 MiB 里必须有 FIT 魔数 `d0 0d fe ed`，且不超过 32 MiB。
+3. **上传**：走临时 HTTP（设备侧 `curl`）传到 `/tmp/hx5_initramfs.bin`，
+   比字节数、比设备端 SHA256。
+4. **擦写**：`flash_eraseall /dev/mtd3` → `nandwrite -p /dev/mtd3`。
+5. **回读校验**：把 mtd3 读回来算 SHA256，和固件比对。
+6. `sync` → `reboot`。
+
+刷完等它起来，浏览器开 `http://192.168.1.1`（过渡系统里 root 无密码），
+把 `immortalwrt-zte-zx279133-cmdc_hx5-9salite-squashfs-sysupgrade.bin` 传进去：
+
+```sh
+sysupgrade -n /tmp/immortalwrt-zte-zx279133-cmdc_hx5-9salite-squashfs-sysupgrade.bin
+```
+
+重启时串口会打印 `search kernel0 image failed` —— **这是正常的**，原厂 zxboot
+发现 A 槽没东西就自动从 B 槽（kernel1，刚被 sysupgrade 写进去的新系统）启动。
+这条命令本工具不代做：它要写 kernel1 并重建 211 MiB 的跨段 UBI（`ubiconcat0`
++ `ubiconcat1`），跑在过渡系统里、由 sysupgrade 自己算分区，比我们隔着 telnet
+去猜要稳得多。
+
+**四个绝对不碰的分区**（这台机器和 SG350H 一样）：
+
+| 分区 | 偏移 / 大小 | 为什么不能碰 |
+| --- | --- | --- |
+| `boot`（mtd1） | 0x00000000 / 2 MiB | 原厂 U-Boot，写坏就真砖，只能 TTL/编程器 |
+| `others`（mtd7） | 0x04200000 / 6 MiB | 里面有 `ZXICVID`（0x400000 处），决定 zxboot 的配置节点 |
+| `parameter tags`（mtd2） | 0x04800000 / 4 MiB | MAC / SN / LOID 等出厂参数 |
+| `GN25L95_datas`（mtd14） | 0x0ff00000 / 1 MiB | 光模块校准数据 |
+
+程序里也写死了这条边界：`HX5_TRANSITION_MTD = 3`，改槽号时用
+`flash_erase /dev/mtd7 0 1`（**只擦第 0 个 128 KiB 块**）而不是
+`flash_eraseall`，自检里也有断言盯着「不许出现 `flash_eraseall mtd7`」
+「不许拿 `sg350h-mtd7.bin` 往 HX5 上写」（HX5 的头部字段比 SG350H 少三个，
+硬写会破坏未知字段）。
 
 ## TTL / XMODEM 救砖（第五个 tab）
 
@@ -1399,7 +1457,7 @@ su user_ftp                     → Password: 输入 j3ba73@8
 
 | 文档 | 作者 | 本工具跟它的关系 |
 |---|---|---|
-| [ttl-flash-hx5-9salite.md](https://github.com/fxfall/ZWRT/blob/master/docs/ttl-flash-hx5-9salite.md) | fxfall（ZWRT） | **HX5-9saLite 的权威刷机文档**：ZX279133 主控、15 个分区的用途与偏移、`conf@00180491` 这个 FIT 节点、以及「boot / others / parameter tags / GN25L95_datas 四个分区绝对不许擦」这条红线，全部来自这份。本工具 HX5 的备份范围、以及「刷机暂时不做」的判断，都按它来 |
+| [ttl-flash-hx5-9salite.md](https://github.com/fxfall/ZWRT/blob/master/docs/ttl-flash-hx5-9salite.md) | fxfall（ZWRT） | **HX5-9saLite 的权威刷机文档**：ZX279133 主控、15 个分区的用途与偏移、`conf@00180491` 这个 FIT 节点、以及「boot / others / parameter tags / GN25L95_datas 四个分区绝对不许擦」这条红线，全部来自这份。本工具 HX5 的备份范围、刷过渡系统时避开哪四个分区，都按它来 |
 | [hx5-9salite-openwrt 刷机说明](https://github.com/TW20022/hx5-9salite-openwrt/blob/main/firmware/%E5%88%B7%E6%9C%BA%E8%AF%B4%E6%98%8E.md) | TW20022 | **HX5 开 Telnet 的路子**：`/usr=CMCCAdmin&psw=...&cmd=1&telnet.gch` 这个后门、`TelnetSet Success!` 这个页面标记、两种密码编码写法、以及「端口开了但不吐 `login:` 就再发一次 `cmd=1`」这条经验，都是从它学来的。它走的是另一条刷机路线（TFTP + U-Boot 重刷），本工具没采用，但开 Telnet 这一层完全一致 |
 | [SG350H 刷机教程（恩山）](https://www.right.com.cn/forum/forum.php?mod=viewthread&tid=8499489&highlight=sg350h) | 恩山论坛 | **SG350H 过渡系统那七步**的来源：什么时候重置启动槽 mtd7、过渡系统写进 mtd3、写完之后怎么进过渡系统。本工具只做第 4、5 步，边界也是照着它划的 |
 
@@ -1500,7 +1558,7 @@ su user_ftp                     → Password: 输入 j3ba73@8
 | `machine_bel.py` | 贝尔 XG-040G-MD / XG-140G-MD：`_web_*` 全家桶、刷 U-Boot、stock2ubi |
 | `machine_fh.py` | 烽火 HG5585F：fh_tool 开 Telnet、factory 1 MiB 镜像 |
 | `machine_sg350h.py` | 星网锐捷 SG350H：`.gch` 开 Telnet、mtd7 启动槽、mtd3 过渡系统 |
-| `machine_hx5.py` | CMDC HX5-9saLite：`telnet.gch` 后门开 Telnet、设备身份读取（刷机未做） |
+| `machine_hx5.py` | CMDC HX5-9saLite：`telnet.gch` 后门开 Telnet、设备身份读取、刷过渡系统到 mtd3 |
 | `flash.py` | 只剩命令行解析、`run_flow` 主流程、MTD 表和公共工具，以及一层**门面转发** |
 
 `flash.py` 用 `get_machine(family)` 懒加载对应子类，并把 `web_base()`、

@@ -337,6 +337,31 @@ SG_MTD7_MTD = 7
 SG_MTD7_SIZE = 0x600000                         # 6 MiB
 SG_MTD7_HEAD_PROBE = 512                        # 开头这么多字节就够读那行 ASCII 头
 
+# ---- CMDC HX5-9saLite：把过渡系统写进 A 槽 mtd3 ------------------------
+#
+# 跟 SG350H 是同一套路（原厂 zxboot 双槽 + initramfs 过渡系统），但有两点
+# 实测差异，别照抄 SG350H 那段代码：
+#
+#   1. **不需要改 mtd7**：HX5 原厂实测 BootImageNum 就是 0x00000000（A 槽），
+#      直接写 mtd3 就能从过渡系统启动；只有发现被切到 B 槽时才就地改 mtd7
+#      头里两个字段。
+#   2. HX5 的 mtd7 头部**少三个字段**（没有 MlUpCloseState / Image0Status /
+#      Image1Status），所以绝对不能拿 sg350h-mtd7.bin 写进 HX5。
+#
+# 固件来自 ZWRT（docs/ttl-flash-hx5-9salite.md，本工具 README 鸣谢里有链接）：
+#   immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb
+# 那个文件名对普通用户太长，本工具让它复制到程序目录并改名，
+# 名字在 config.ini 的 [hx5] transition_file 里可改。
+HX5_TRANSITION_FILE = "hx5过渡固件.itb.bin"
+HX5_TRANSITION_REMOTE = "/tmp/hx5_initramfs.bin"   # /tmp 是 160 MiB tmpfs
+HX5_TRANSITION_MTD = 3                             # A 槽 kernel0（32 MiB）
+HX5_TRANSITION_MAGIC = b"\x99\x99\x99\x99DDDDUUUU\xaa\xaa\xaa\xaa"
+HX5_FIT_MAGIC = b"\xd0\x0d\xfe\xed"             # FIT/DTB 头，必须有
+HX5_MTD7_MTD = 7
+HX5_MTD7_SIZE = 0x600000                           # 6 MiB
+HX5_MTD7_HEAD_BYTES = 0x20000                      # 只动第一个擦除块；
+                                                   # ZXICVID 在 0x400000，远得很
+
 # --- NAND 闪存 / ECC 兼容性检查（见 nandcheck.py 顶部的长注释）---
 # 背景：HG5585F / HG5382A 用并行 NAND，同型号不同批次焊不同颗粒。
 # Winbond W29N02KVSIAF 和 Toshiba TC58NVG1S3HTAI0 几何参数完全一样，
@@ -631,6 +656,7 @@ def parse_args(argv):
             "preloader": "", "preloader_fix": False,
             "sg_wan": False,     # SG350H：是否同时允许 WAN 侧 telnet（默认否）
             "sg_dry_run": False,  # SG350H：只读模式，不提交修改
+            "hx5_dry_run": False,  # HX5-9saLite：只读模式（只查、不开）
             "_rest": []}          # 未识别的参数原样转给 ttl_rescue.py
     i = 0
     while i < len(argv):
@@ -667,6 +693,8 @@ def parse_args(argv):
             args["sg_wan"] = True; i += 1
         elif a == "--sg-dry-run":
             args["sg_dry_run"] = True; i += 1
+        elif a == "--hx5-dry-run":
+            args["hx5_dry_run"] = True; i += 1
         elif a == "--no-browser":
             args["no_browser"] = True; i += 1
         elif a == "--serial-port" and i + 1 < len(argv):
@@ -692,8 +720,8 @@ def parse_args(argv):
             print("用法: python3 flash.py "
                   "[--mode telnet|ftp|backup|flash|stock2ubi|report|ttl] "
                   "[--no-enable-telnet] [--no-enable-ftp] [--force-backup] "
-                  "[--reboot] [--model bel|hg5585f|sg350h] "
-                  "[--sg-wan] [--sg-dry-run] "
+                  "[--reboot] [--model bel|hg5585f|sg350h|hx5] "
+                  "[--sg-wan] [--sg-dry-run] [--hx5-dry-run] "
                   "[--stock2ubi-file 路径] "
                   "[--preloader preloader.bin] [--preloader-fix] "
                   "[--stock2ubi-ignore-kernel] [--no-browser] "
@@ -2975,7 +3003,7 @@ def sg_flash_flow(*a, **kw):
 
 
 # ---- 转发：CMDC HX5-9saLite ----------------------------------------------
-# 这台机器目前只有两个动作：后门开 telnet、读设备身份。刷机还没做。
+# 三个动作：后门开 telnet、读设备身份、刷过渡系统到 A 槽 mtd3。
 
 def enable_telnet_via_backdoor(*a, **kw):
     return get_machine("hx5").enable_telnet_via_backdoor(*a, **kw)
@@ -2983,6 +3011,26 @@ def enable_telnet_via_backdoor(*a, **kw):
 
 def _collect_hx5_info(*a, **kw):
     return get_machine("hx5")._collect_hx5_info(*a, **kw)
+
+
+def find_hx5_file(*a, **kw):
+    return get_machine("hx5").find_hx5_file(*a, **kw)
+
+
+def _hx5_read_boot_slot(*a, **kw):
+    return get_machine("hx5")._hx5_read_boot_slot(*a, **kw)
+
+
+def hx5_ensure_boot_slot(*a, **kw):
+    return get_machine("hx5").hx5_ensure_boot_slot(*a, **kw)
+
+
+def hx5_flash_transition(*a, **kw):
+    return get_machine("hx5").hx5_flash_transition(*a, **kw)
+
+
+def hx5_flash_flow(*a, **kw):
+    return get_machine("hx5").hx5_flash_flow(*a, **kw)
 
 
 def _unique_backup_dir():
@@ -3037,10 +3085,11 @@ def run_flow(args, confirm_flash=None):
         mode_desc = "开启 Telnet + 备份 + 刷过渡系统到 mtd3（危险！）"
     if PROFILE.family == "hx5" and mode == "backup":
         mode_desc = "开启 Telnet + 备份全部分区（15 个，约 512 MiB，不刷机）"
-    if PROFILE.family == "hx5" and mode in ("flash", "stock2ubi"):
-        # 别让横幅先喊「危险！刷写 U-Boot」再被能力闸拒掉 —— 这台机器的
-        # 刷机根本没适配，横幅就该说实话。
-        mode_desc = "（未适配）本机型只支持开 Telnet 与备份，刷机功能没做"
+    if PROFILE.family == "hx5" and mode == "flash":
+        mode_desc = "开启 Telnet + 备份 + 刷过渡系统到 mtd3（危险！）"
+    if PROFILE.family == "hx5" and mode == "stock2ubi":
+        # HX5 没有 U-Boot 层的 stock2ubi 流程，别让横幅喊错。
+        mode_desc = "（未适配）HX5 不走 stock2ubi，刷机请用 --mode flash"
     print("=" * 60)
     print(f"  XG-040G-MD 工具 v{VERSION}  ·  运行模式: {mode} — {mode_desc}")
     print("=" * 60)
@@ -3056,9 +3105,9 @@ def run_flow(args, confirm_flash=None):
               f"「备份全部分区」与「刷过渡系统」，--mode {mode} 尚未适配。")
         return
 
-    if PROFILE.family == "hx5" and mode not in ("telnet", "backup"):
-        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」与"
-              f"「备份全部分区」，--mode {mode} 尚未适配（刷机适配还没做）。")
+    if PROFILE.family == "hx5" and mode not in ("telnet", "backup", "flash"):
+        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」、「备份全部分区」"
+              f"与「刷过渡系统」，--mode {mode} 尚未适配。")
         return
 
     # === 0. --reboot：只重启光猫然后退出 ===
@@ -3152,7 +3201,8 @@ def run_flow(args, confirm_flash=None):
                                   dry_run=bool(args.get("sg_dry_run")))
         elif PROFILE.telnet_enable == "backdoor":
             # HX5-9saLite：一个 GET 就完事，不需要登录配置页。
-            enable_telnet_via_backdoor(dry_run=bool(args.get("sg_dry_run")))
+            enable_telnet_via_backdoor(
+                dry_run=bool(args.get("hx5_dry_run") or args.get("sg_dry_run")))
         elif PROFILE.supports_web_telnet:
             enable_telnet_via_web()
         else:
@@ -3391,12 +3441,20 @@ def run_flow(args, confirm_flash=None):
         #
         # SG350H 走自己的流程（mtd7 启动槽 + mtd3 过渡系统），不适用 tcboot
         # 那套机型黑名单（那是 AN7581 芯片的 U-Boot 固件，两码事）。
-        if PROFILE.family == "sg350h":
+        if PROFILE.family in ("sg350h", "hx5"):
             print("\n⚠️  即将写入设备分区：")
-            print(f"    · /dev/mtd{SG_MTD7_MTD}  仅当启动槽标记是 B 槽时写回归零版")
-            print(f"    · /dev/mtd{SG_TRANSITION_MTD}  过渡系统（initramfs，"
-                  f"跑内存、重启即失效）")
-            print("    · mtd1（boot/U-Boot）**不会**被触碰")
+            if PROFILE.family == "sg350h":
+                print(f"    · /dev/mtd{SG_MTD7_MTD}  仅当启动槽标记是 B 槽时写回归零版")
+                print(f"    · /dev/mtd{SG_TRANSITION_MTD}  过渡系统（initramfs，"
+                      f"跑内存、重启即失效）")
+                print("    · mtd1（boot/U-Boot）**不会**被触碰")
+            else:
+                print(f"    · /dev/mtd{HX5_TRANSITION_MTD}  过渡系统（initramfs，"
+                      f"跑内存、重启即失效）")
+                print(f"    · /dev/mtd{HX5_MTD7_MTD}  只有启动槽被切到 B 槽时，"
+                      f"才改头部两个字段（不整片覆盖）")
+                print("    · mtd1（boot）、mtd2（出厂参数）、mtd14（光模块校准）"
+                      "**不会**被触碰")
             if not args.get("yes"):
                 if confirm_flash is not None:
                     if not confirm_flash():
@@ -3409,7 +3467,10 @@ def run_flow(args, confirm_flash=None):
                         print("[*] 已取消，未做任何写入。")
                         tn.close()
                         return
-            ok = sg_flash_flow(tn, local_ip)
+            if PROFILE.family == "hx5":
+                ok = hx5_flash_flow(tn, local_ip)
+            else:
+                ok = sg_flash_flow(tn, local_ip)
             tn.close()
             if not ok:
                 print("\n[✗] 刷写未完成，请按上面的提示处理。")
