@@ -3037,6 +3037,10 @@ def run_flow(args, confirm_flash=None):
         mode_desc = "开启 Telnet + 备份 + 刷过渡系统到 mtd3（危险！）"
     if PROFILE.family == "hx5" and mode == "backup":
         mode_desc = "开启 Telnet + 备份全部分区（15 个，约 512 MiB，不刷机）"
+    if PROFILE.family == "hx5" and mode in ("flash", "stock2ubi"):
+        # 别让横幅先喊「危险！刷写 U-Boot」再被能力闸拒掉 —— 这台机器的
+        # 刷机根本没适配，横幅就该说实话。
+        mode_desc = "（未适配）本机型只支持开 Telnet 与备份，刷机功能没做"
     print("=" * 60)
     print(f"  XG-040G-MD 工具 v{VERSION}  ·  运行模式: {mode} — {mode_desc}")
     print("=" * 60)
