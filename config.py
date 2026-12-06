@@ -134,6 +134,24 @@ DEFAULTS = {
         "telnet_password": "admin!@#123",
         # 是否同时允许从 WAN 侧 telnet。默认否 —— 别在公网上开 23 端口。
         "wan": "false",
+        # 刷过渡系统用的两个本地文件。允许用户改名/换路径：
+        #   · 过渡固件是上游 ImmortalWrt 编出来的 initramfs（教程里叫
+        #     sg350h_initramfs_ok.bin），文件名因人而异；
+        #   · mtd7 归零片改叫 sg350h-mtd7.bin，和别的机型的 mtd7 区分开。
+        # 只写文件名 = 按「exe 目录 → 解包目录 → 本模块目录 → 当前目录」
+        # 的顺序找；写相对路径或绝对路径 = 只按那个路径找（见 find_sg_file）。
+        "transition_file": "sg350h过渡固件.itb.bin",
+        "mtd7_file": "sg350h-mtd7.bin",
+    },
+    # CMDC HX5-9saLite（第四个机型标签页）。
+    # 和 SG350H 一样是中兴系设备，但固件不通用、账号体系独立，所以单独一段。
+    "hx5": {
+        "router_ip": "192.168.1.1",
+        # 网页超级账号：后门 URL 的 usr/psw 就是它
+        "super_username": "CMCCAdmin",
+        "super_password": "aDm8H%MdA",
+        # telnet 登录密码（账号固定 CMCCAdmin，su 到 root 用同一个密码）
+        "telnet_password": "aDm8H%MdA",
     },
     "serial": {
         # TTL 串口（拆机接线）：走这条路时不需要 Telnet / FTP / 超级密码，
@@ -194,6 +212,7 @@ _SECTION_COMMENTS = {
     "super": "网页超级管理员账号（用于自动开启 Telnet / FTP）",
     "fh": "烽火 / AN7581 家族（第二个标签页）",
     "sg": "星网锐捷 SG350H（第三个标签页）",
+    "hx5": "CMDC HX5-9saLite（第四个标签页）",
     "serial": "TTL 串口（拆机接线）",
     "rescue": "TTL / XMODEM 救砖（第四个标签页）",
     "safety": "安全开关",
@@ -323,12 +342,22 @@ def sg_defaults(model=None):
     """星网锐捷 SG350H tab 的默认值（新建配置或点「恢复默认」时用）。"""
     import models as models_mod
     m = model or models_mod.get("sg350h")
+    # 两个刷机文件名以 flash.py 里的常量为准（那边是实际使用的地方），
+    # 这里只是把默认值抄进新建的 config.ini，用户可直接改成自己的文件名/路径。
+    try:
+        import flash as _flash
+        trans = _flash.SG_TRANSITION_FILE
+        mtd7 = _flash.SG_MTD7_FILE
+    except Exception:  # noqa: BLE001  flash 还没导入时退回字面默认值
+        trans, mtd7 = "sg350h过渡固件.itb.bin", "sg350h-mtd7.bin"
     return {
         "router_ip": m.router_ip,
         "super_username": m.super_user,
         "super_password": m.super_password,
         "telnet_password": m.telnet_password,
         "wan": "false",
+        "transition_file": trans,
+        "mtd7_file": mtd7,
     }
 
 
@@ -349,6 +378,46 @@ def apply_sg_to_flash(cfg, flash):
     })
     # 这个机型没有 FTP（也用不着：su root 只要密码），刷机也还没做；
     # 把两个自动开关摆正，免得 run_flow 读到上一个 tab 留下的值去做多余的事。
+    flash.AUTO_ENABLE_TELNET = True
+    flash.AUTO_ENABLE_FTP = False
+    # 刷机文件名/路径：留空就沿用 flash.py 的默认值，绝不写成空串
+    # （空串会让 find_sg_file 去 stat 一个目录，报出莫名其妙的错误）。
+    for key, attr in (("transition_file", "SG_TRANSITION_FILE"),
+                      ("mtd7_file", "SG_MTD7_FILE")):
+        val = cfg.get("sg", key, fallback="").strip()
+        if val:
+            setattr(flash, attr, val)
+    return m
+
+
+def hx5_defaults(model=None):
+    """CMDC HX5-9saLite tab 的默认值（新建配置或点「恢复默认」时用）。"""
+    import models as models_mod
+    m = model or models_mod.get("hx5")
+    return {
+        "router_ip": m.router_ip,
+        "super_username": m.super_user,
+        "super_password": m.super_password,
+        "telnet_password": m.telnet_password,
+    }
+
+
+def apply_hx5_to_flash(cfg, flash):
+    """把 CMDC HX5-9saLite tab 的配置写进运行时状态。
+
+    和 [sg] 一样是独立一套：不碰贝尔/烽火的 [device]/[telnet]/[super]，
+    否则在一个 tab 保存就会把另一个 tab 的账号冲掉。
+    """
+    import device as device_mod
+    import models as models_mod
+    m = models_mod.get("hx5")
+    device_mod.configure_device("hx5", overrides={
+        "router_ip": cfg.get("hx5", "router_ip", fallback="").strip(),
+        "super_username": cfg.get("hx5", "super_username", fallback="").strip(),
+        "super_password": cfg.get("hx5", "super_password", fallback="").strip(),
+        "telnet_password": cfg.get("hx5", "telnet_password", fallback="").strip(),
+    })
+    # 这台机器既没有 FTP 也不需要（su root 只要密码），刷机还没做。
     flash.AUTO_ENABLE_TELNET = True
     flash.AUTO_ENABLE_FTP = False
     return m

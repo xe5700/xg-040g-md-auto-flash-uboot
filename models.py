@@ -20,6 +20,7 @@ import os
 BEL = "bel"          # 贝尔 / 上海诺基亚贝尔（NBEL）XG-040G-MD、XG-140G-MD
 HG5585F = "hg5585f"  # 烽火 FiberHome HG5585F CT（电信）
 SG350H = "sg350h"    # 星网锐捷 SG350H 智能网关（移动，中兴 ZX279133 芯片）
+HX5 = "hx5"          # CMDC 中移物联 HX5-9saLite（移动，同 SG350H 的 ZX279133）
 DEFAULT_MODEL = BEL
 
 
@@ -74,9 +75,19 @@ class Model:
         # tftp=设备侧 busybox tftp 推到主机的临时 TFTP 服务器；
         # auto=先探测 curl，没有才退 tftp（默认，最稳）。
         self.backup_transport = kw.get("backup_transport", "auto")
+        # 登录后 shell 的提示符候选（按机型写死，**不要**用正则）。
+        # 备份/读分区表都要「等提示符出现」才知道一条命令跑完了，而各机型
+        # 的提示符并不一样：
+        #   贝尔 / 烽火：受限 shell 是 `#`（主机名或 `>` 结尾的变体也含 #）
+        #   SG350H     ：su 之后是 `/ #`
+        #   HX5-9saLite：始终是 `~ $`（su 成功后也不变，实测 2/2）
+        # 用一个元组而不是单个字符串，是因为有多候选时可以用 expect() 一次
+        # 并行等，不会把超时时间乘上候选个数。
+        self.shell_prompts = tuple(kw.get("shell_prompts", ("#",)))
         # telnet 开启方式：web=贝尔 CGI 网页一键开（/system.cgi?telnet+on）、
         # fhtool=用 fh_tool RPC 开（烽火，无需登录）、
         # webgch=星网锐捷的 .gch 配置页开（SG350H，见 sg350h_telnet.py）、
+        # backdoor=HX5-9saLite 的 telnet.gch 后门 URL（见 machine_hx5.py）、
         # manual=只能手动开
         self.telnet_enable = kw.get("telnet_enable", "web")
         # 功能开关
@@ -214,6 +225,47 @@ MODELS = {
              "流式回传 + flash_eraseall/nandwrite 写 A 槽）。"
              "U-Boot（mtd1）不碰。",
         tab_title="  星网锐捷 SG350H（移动版）  ",
+    ),
+    HX5: Model(
+        HX5,
+        name="CMDC HX5-9saLite（移动智能网关）",
+        short="CMDC",
+        router_ip="192.168.1.1",
+        web_port=80,
+        super_user="CMCCAdmin",
+        super_password="aDm8H%MdA",
+        # telnet 账号与提权密码都是 CMCCAdmin / aDm8H%MdA（实测：登录后是
+        # 受限用户 uid=108，su root 用同一个密码就拿到 uid=0）。
+        telnet_user="CMCCAdmin",
+        telnet_password="aDm8H%MdA",
+        su_user="root",
+        su_password="aDm8H%MdA",
+        need_ftp_for_su=False,
+        # 与 SG350H 同一套：设备侧 dd 直读 mtdN 后 curl PUT 到主机临时
+        # HTTP 服务器（/bin/curl、/bin/dd 实测都在，mtd14 回传 1,048,576
+        # 字节校验通过）。
+        backup_transport="curl",
+        # 不走上图那几种「登录后找开关」的路子，而是一个 GET 就完事：
+        #   /usr=CMCCAdmin&psw=<密码>&cmd=1&telnet.gch
+        # 返回页面里出现 `TelnetSet Success!` 即成功；端口 23 由 telnetd
+        # 监听。注意它**只改运行时进程**，设备断电重启就又关了。
+        telnet_enable="backdoor",
+        supports_web_telnet=False,
+        supports_stock2ubi=False,
+        # 刷机还没做（用户明确「刷机暂时先不做」）。等做了再按 SG350H
+        # 那条 mtd7 启动槽 + mtd3 过渡系统的路子补 family 分支。
+        supports_uboot_flash=False,
+        family="hx5",
+        # 关键差异：HX5 的提示符始终是 `~ $`，不是 `#`。备份流程里
+        # 「等提示符判断命令结束」必须按机型换候选，否则每次都要干等超时。
+        # 提示符匹配的是**整段** `~ $`，不是单字符 `$`：
+        # 设备会把命令回显回来，`echo CURLEXIT=$?` 这种命令里的 `$` 会让
+        # 单字符候选提前命中（实测让「有没有 curl」判错）。整段匹配不会。
+        shell_prompts=("~ $",),
+        note="支持「一键开启 Telnet」（telnet.gch 后门）与「备份全部 15 个"
+             "分区」（dd|curl 流式回传）。分区表与 SG350H 逐字节一致，"
+             "但固件不通用；刷机功能尚未实现。",
+        tab_title="  CMDC HX5-9saLite（移动版）  ",
     ),
 }
 

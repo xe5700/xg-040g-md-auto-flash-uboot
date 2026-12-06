@@ -110,13 +110,14 @@ datas = [
     # sg350h_telnet.py 是星网锐捷 SG350H（界面上第三个 tab）的一键开 Telnet 后端。
     # machine_sg350h 里 `import sg350h_telnet`，靠 datas 解包才能 import 到。
     ("sg350h_telnet.py", "."),
-    # machine_*.py 是各机型的刷机动作（贝尔/烽火/星网锐捷各一个类）。
+    # machine_*.py 是各机型的刷机动作（贝尔/烽火/星网锐捷/CMDC 各一个类）。
     # flash.py 的 get_machine() 用普通 __import__ 加载。
     # 以后新增机型，这里也要同步加一行，否则运行时报 ModuleNotFoundError。
     ("machine_base.py", "."),
     ("machine_bel.py", "."),
     ("machine_fh.py", "."),
     ("machine_sg350h.py", "."),
+    ("machine_hx5.py", "."),
 ]
 # tcboot.bin 是可选的：存在就一起打包，作为「找不到外部文件」时的兜底
 if os.path.isfile("tcboot.bin"):
@@ -140,7 +141,7 @@ for _icon in ("icon.png", "icon.ico"):
 # 上游没有这个文件（是设备自己备份出来再手工改的），没地方去拉。
 # 注意 exe 体积：过渡固件 26 MiB，加上去 exe 会到 40 MiB 左右。
 # CI 只校验「不能太小」（<18000000 判失败），没有上限，所以没问题。
-for _sg in ("mtd7.bin", "sg350h过渡固件.itb.bin"):
+for _sg in ("sg350h-mtd7.bin", "sg350h过渡固件.itb.bin"):
     if os.path.isfile(_sg):
         datas.append((_sg, "."))
 
@@ -213,6 +214,7 @@ FLASH_HIDDEN = [
     "machine_bel",
     "machine_fh",
     "machine_sg350h",
+    "machine_hx5",
 ]
 
 a = Analysis(

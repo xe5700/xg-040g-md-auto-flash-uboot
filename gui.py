@@ -393,6 +393,7 @@ class App:
         tab_bel = ttk.Frame(notebook)
         tab_fh = ttk.Frame(notebook)
         tab_sg = ttk.Frame(notebook)
+        tab_hx5 = ttk.Frame(notebook)
         tab_ttl = ttk.Frame(notebook)
         # tab 顺序 = 机型的常见程度，tab 索引到机型的映射**只**在
         # _tab_model() 里维护一份（以前是三处硬编码 idx==1/idx==2，
@@ -400,6 +401,7 @@ class App:
         notebook.add(tab_bel, text="  贝尔 XG-040G-MD / XG-140G-MD（移动版）  ")
         notebook.add(tab_fh, text="  烽火 HG5585F 电信版  ")
         notebook.add(tab_sg, text="  星网锐捷 SG350H（移动版）  ")
+        notebook.add(tab_hx5, text="  CMDC HX5-9saLite（移动版）  ")
         # 救砖 tab 独立成一页、而不是塞进两个机型 tab 里：
         #   · 它和机型无关 —— 贝尔/烽火都是 AN7581，BL2 停在 "Press x" 的样子
         #     一模一样，救砖流程没有任何区别；
@@ -410,11 +412,12 @@ class App:
 
         # tab 索引 ↔ 机型的唯一映射。顺序必须与上面 notebook.add 的顺序一致。
         # 救砖 tab 不属于任何机型（砖了就没有机型可言），所以用 None 占位。
-        self._TAB_MODELS = ("bel", "hg5585f", "sg350h", None)
+        self._TAB_MODELS = ("bel", "hg5585f", "sg350h", "hx5", None)
 
         self._build_bel_tab(self._make_scroll_tab(tab_bel))
         self._build_fh_tab(self._make_scroll_tab(tab_fh))
         self._build_sg_tab(self._make_scroll_tab(tab_sg))
+        self._build_hx5_tab(self._make_scroll_tab(tab_hx5))
         self._build_ttl_tab(self._make_scroll_tab(tab_ttl))
 
         # ===== 共用底部：配置按钮 + 日志 =====
@@ -1053,7 +1056,8 @@ class App:
         self.btn_sg_flash.pack(side="left")
         ttk.Label(
             frow, foreground="#666",
-            text="需要 mtd7.bin 与 sg350h过渡固件.itb.bin 放在程序同目录"
+            text="两个文件的文件名/路径可在 config.ini 的 [sg] 里改"
+                 "（mtd7_file / transition_file）"
         ).pack(side="left", padx=(10, 0))
 
         self._note_box(
@@ -1062,8 +1066,9 @@ class App:
             "1=先写回归零版 mtd7.bin，读不出或异常值一律中止）；"
             "② 过渡固件头 16 字节魔数与 SHA256；③ 传到设备后本地/远端哈希一致；"
             "④ 写完回读整段 SHA256 校验。任何一步不符就停，不会硬写。\n"
-            "刷完必须**真断电重启**（reboot 命令进不了过渡系统），然后在过渡系统里"
-            "用 sysupgrade 刷正式固件。过渡系统重启后清空，想再进去得重刷一次。",
+            "刷完会自动 sync 后 reboot（双启动分区 + 原装 U-Boot 未动，重启是安全的；"
+            "断电重启同样可以）。随后在过渡系统里用 sysupgrade 刷正式固件 —— "
+            "这一步本工具不代劳。过渡系统重启后清空，想再进去得重刷一次。",
             kind="warn").pack(fill="x", pady=(8, 0))
 
         ttk.Label(
@@ -1071,6 +1076,140 @@ class App:
             text="⚠️ 恢复出厂是物理操作：脚本只能等网页就绪，按 reset 键这一步"
                  "必须你自己做。指示灯没闪够 3 次就松手，密码可能还是旧的。"
         ).pack(anchor="w", pady=(8, 0))
+
+    def _build_hx5_tab(self, outer):
+        """CMDC HX5-9saLite（移动智能网关）：开 Telnet + 备份全部分区。
+
+        为什么单独一页、而不是并进 SG350H 那个 tab：两台机器的硬件确实是
+        同一套（中兴 ZX279133 / 256 MiB 并口 NAND / `/proc/mtd` 逐字节一致），
+        但**固件不通用**，开 Telnet 的路子也完全不同 ——
+          · SG350H 要登录 .gch 配置页、抓第二个 session_token、AES 加密提交表单；
+          · HX5-9saLite 只要对 /telnet.gch 发一个带 cmd=1 的 GET，连登录都不用。
+        把两套提示塞进同一页，用户会分不清哪句话适用于自己的机器。
+
+        这一页只有两件事：开 Telnet、备份。刷机还没做（用户明确说先不做），
+        所以这里没有刷机区，也不放灰按钮 —— 空着比放个点不动的按钮诚实。
+        """
+        self._tip_bar(
+            outer,
+            "用途：CMDC HX5-9saLite 移动智能网关的「一键开启 Telnet」与「备份全部分区」。\n"
+            "开 Telnet 走设备自带的 telnet.gch 后门（不需要登录配置页）；"
+            "备份走 dd | curl 流式回传到本机，不在设备上留任何临时文件。\n"
+            "⚠️ 分区布局与星网锐捷 SG350H 完全一致，但**固件不通用** —— "
+            "别把 SG350H 的镜像刷到这台机器上；也别忘了先恢复出厂"
+            "（按住 reset 30 秒以上，直到指示灯闪 3 次以上）。")
+
+        acct = ttk.LabelFrame(
+            outer, text="参数（保存在 config.ini 的 [hx5]）", padding=8)
+        acct.pack(fill="x")
+
+        rows = [
+            ("hx5", "router_ip", "光猫地址", False,
+             "光猫的管理地址，默认 192.168.1.1"),
+            ("hx5", "super_username", "网页超级账号", False,
+             "默认 CMCCAdmin；后门 URL 里的 usr 就是它"),
+            ("hx5", "super_password", "网页超级密码", False,
+             "默认 aDm8H%MdA；同时用于 telnet 里 su root 提权"),
+            ("hx5", "telnet_password", "telnet 登录密码", True,
+             "账号固定 CMCCAdmin；默认与超级密码相同"),
+        ]
+        self._build_account_rows(acct, rows)
+
+        ttk.Label(
+            outer, foreground="#666", justify="left", wraplength=940,
+            text="telnet 账号由设备固定为 CMCCAdmin，界面上不提供修改。"
+                 "登录后是受限用户（uid=108），要 su root 才能读分区表。"
+        ).pack(anchor="w", pady=(6, 0))
+
+        ops = ttk.LabelFrame(
+            outer, text="操作（开 Telnet 会改设备状态；备份只读，不写任何分区）",
+            padding=8)
+        ops.pack(fill="x", pady=(10, 0))
+
+        row = ttk.Frame(ops)
+        row.pack(fill="x")
+        self.btn_hx5_telnet = ttk.Button(
+            row, text="① 一键开启 Telnet", width=22,
+            command=lambda: self.run_hx5_mode("telnet"))
+        self.btn_hx5_telnet.pack(side="left")
+        self.btn_hx5_backup = ttk.Button(
+            row, text="② 备份全部分区", width=22,
+            command=lambda: self.run_hx5_mode("backup"))
+        self.btn_hx5_backup.pack(side="left", padx=(8, 0))
+        self.hx5_dry_run = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            row, text="只读模式（只探测，不发送开启请求）",
+            variable=self.hx5_dry_run).pack(side="left", padx=(10, 0))
+
+        self._note_box(
+            ops,
+            "注意：这个开关**只作用于运行时进程** —— 设备断电重启后 Telnet 会"
+            "自动关闭，每次刷机/重启前都要重新点一次（设备端没有持久化配置）。",
+            kind="warn").pack(fill="x", pady=(8, 0))
+
+        self._note_box(
+            ops,
+            "备份会把 15 个分区全部读出来（合计 512 MiB，其中 mtd0 是 256 MiB 整片镜像）。"
+            "每个分区独立校验大小与 SHA256，并写进 device.json；下次遇到同一台设备"
+            "（SN 相同）会自动跳过，除非点「强制重新备份」。\n"
+            "本流程只读 /dev/mtd*，不写任何分区。刷机功能还没做。",
+            kind="info").pack(fill="x", pady=(6, 0))
+
+        steps = ttk.LabelFrame(
+            outer, text="开 Telnet 时会自动做这些事", padding=8)
+        steps.pack(fill="x", pady=(10, 0))
+        ttk.Label(
+            steps, justify="left", wraplength=940,
+            text="1. 先探 tcp/23：已经开着就直接跳过（避免反复 toggle 把 telnetd 弄卡）\n"
+                 "2. GET /usr=<账号>&psw=<密码>&cmd=1&telnet.gch（密码两种编码都试一次）\n"
+                 "3. 页面里出现 TelnetSet Success! 才算成功（HTTP 200 不算）\n"
+                 "4. 轮询 tcp/23 最多 10 秒；没起来就补发一次 cmd=1"
+                 "（文档里的已知现象，不用断电）\n"
+                 "5. 端口 OPEN 才打印账号密码"
+        ).pack(anchor="w")
+
+        bsteps = ttk.LabelFrame(outer, text="备份时会自动做这些事", padding=8)
+        bsteps.pack(fill="x", pady=(10, 0))
+        ttk.Label(
+            bsteps, justify="left", wraplength=940,
+            text="1. 用 CMCCAdmin 登录 telnet，再 su root（密码相同）\n"
+                 "2. 读 /proc/mtd 拿到本机真实分区表（15 个分区，不写死）\n"
+                 "3. 在本机起一个临时 HTTP 服务，先让设备 curl 回 ping 一次\n"
+                 "4. 逐个分区 dd if=/dev/mtdN | curl -T - 上传到本机（流式，不落设备磁盘）\n"
+                 "5. 每个分区比对大小、算 SHA256，任何一项不符立刻中止\n"
+                 "6. 从网页标题 + /tagparam/paramtag + /etc/version 读型号/SN/版本，"
+                 "连同文件清单写进 backup_*/device.json"
+        ).pack(anchor="w", pady=(0, 2))
+
+        ttk.Label(
+            outer, foreground="#a50e0e", justify="left", wraplength=940,
+            text="⚠️ 这台机器目前只做了「开 Telnet」和「备份」。"
+                 "刷机（过渡系统 / 正式固件）还没适配，别拿 SG350H 的文件试。"
+        ).pack(anchor="w", pady=(8, 0))
+
+    def run_hx5_mode(self, mode):
+        """CMDC HX5-9saLite 的操作入口。"""
+        flash = self._prepare()
+        if flash is None:
+            return
+        serial = self._serial_args()
+        if serial is None:
+            return
+        args = {"mode": mode,
+                "enable_telnet": True,
+                "enable_ftp": False,
+                "yes": False,
+                "reboot": False,
+                "force_backup": False,
+                "sg_wan": False,
+                "sg_dry_run": bool(self.hx5_dry_run.get())}
+        args.update(serial)
+        label = {"telnet": "一键开启 Telnet",
+                 "backup": "备份全部分区"}[mode]
+        dry = "（只读模式）" if args["sg_dry_run"] else ""
+        self.log_line(f"\n{'=' * 56}\n[*] 开始：{label}{dry}"
+                      f"（机型：{self.model.short}）\n{'=' * 56}\n")
+        self._run_flash(flash, args)
 
     def on_toggle_sg_flash(self):
         """SG350H 刷机闸：勾选才解锁按钮。"""
@@ -1125,7 +1264,7 @@ class App:
                 "  · mtd7（others）：仅当启动槽标记是 B 槽时写回归零版\n"
                 "  · mtd3（A 槽 kernel0）：写入过渡系统 initramfs\n\n"
                 "mtd1（boot/U-Boot）不会被写，B 槽原厂内核也不会动。\n"
-                "写入后必须真断电重启才能进过渡系统。\n"
+                "写入后程序会自动 sync 并重启，重启后进入过渡系统。\n"
                 "中途断电可能让 mtd3 变成空分区（可重刷，B 槽原厂仍在）。"
                 + extra + "\n\n仍要继续吗？"):
             return
@@ -1775,6 +1914,8 @@ class App:
             cfgmod.apply_fh_to_flash(self.cfg, self.flash)
         elif fam == "sg350h":
             cfgmod.apply_sg_to_flash(self.cfg, self.flash)
+        elif fam == "hx5":
+            cfgmod.apply_hx5_to_flash(self.cfg, self.flash)
         else:
             cfgmod.apply_model(self.cfg, self.flash, self.model)
             cfgmod.apply_to_flash(self.cfg, self.flash)
@@ -2702,7 +2843,8 @@ def self_test():
 
     # 4a-pre. 机型子类模块（machine_*.py）。普通 import（config 已把程序目录
     # 插进 sys.path）。漏打会在用户真点「刷机」时才炸，所以在这里前置判死。
-    for _mf in ("machine_base", "machine_bel", "machine_fh", "machine_sg350h"):
+    for _mf in ("machine_base", "machine_bel", "machine_fh", "machine_sg350h",
+                "machine_hx5"):
         try:
             _mod = __import__(_mf)
             _classes = [v for v in vars(_mod).values()

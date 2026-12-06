@@ -331,7 +331,7 @@ SG_TRANSITION_MAGIC = b"\x99\x99\x99\x99DDDDUUUU\xaa\xaa\xaa\xaa"  # 头 16 字�
 #
 # 为什么要用自带的 mtd7.bin 而不是备份的那份：备份里 BootImageNum 就是 1
 # （正是它需要被重置的原因），写回去等于没做。自带的这份是「归零版」。
-SG_MTD7_FILE = "mtd7.bin"
+SG_MTD7_FILE = "sg350h-mtd7.bin"
 SG_MTD7_REMOTE = "/tmp/sg_mtd7.bin"
 SG_MTD7_MTD = 7
 SG_MTD7_SIZE = 0x600000                         # 6 MiB
@@ -451,7 +451,7 @@ def read_mtd_table(tn):
             time.sleep(0.6)
         drain(tn)
         tn.write(b"cat /proc/mtd\n")
-        out = read_until_prompt(tn, ["#".encode()], timeout=30)
+        out = read_until_prompt(tn, list(shell_prompts()), timeout=30)
         table = parse_mtd_table(out)
         if table:
             return table
@@ -547,6 +547,39 @@ def drain(tn):
         tn.read_very_eager()
     except Exception:  # noqa: BLE001
         pass
+
+def shell_prompts():
+    """当前机型的 shell 提示符候选（元组，元素是 str）。
+
+    为什么需要这个函数：整个流程大量依赖「等到提示符 = 这条命令跑完了」，
+    而提示符本身就随机型变：
+      · 贝尔 / 烽火：`#`
+      · 星网锐捷 SG350H：su 之后 `/ #`
+      · CMDC HX5-9saLite：始终 `~ $`（su 成功后也不变）
+    以前 `read_mtd_table` / `_backup_one_*` 里把 `"#"` 写死，换到 HX5 上
+    就变成每条命令白等 30~60 秒然后报「读取失败」。改成从机型档案取，
+    这样新增机型只要在 models.py 里写 `shell_prompts=("$",)` 就够了。
+    """
+    # PROFILE 是 device.Profile（运行状态），机型档案在 PROFILE.model 里。
+    # 早期写成 PROFILE.shell_prompts 会永远拿到默认值 ("#",)——因为 Profile
+    # 上没有这个属性 —— 表现就是 HX5 上每条命令都白等到超时。
+    model = getattr(PROFILE, "model", None)
+    prompts = getattr(model, "shell_prompts", None) if model is not None else None
+    if not prompts:
+        return ("#",)
+    return tuple(prompts)
+
+def wait_shell_prompt(tn, timeout=TIMEOUT):
+    """等到**当前机型**的提示符出现，返回 True/False。
+
+    用 expect_any 一次并行等多个候选，而不是 for 循环里挨个 wait_for ——
+    后者会把超时时间乘上候选个数（HX5 是 2 个候选 → 双倍白等）。
+    """
+    hit, _text = expect_any(tn, list(shell_prompts()), timeout=timeout)
+    if hit in (None, "closed"):
+        print(f"[!] 等待提示符 {shell_prompts()} 超时（{timeout}s）")
+        return False
+    return True
 
 def is_port_open(host, port, timeout=3):
     """检查 TCP 端口是否可连接"""
@@ -2087,34 +2120,50 @@ class _TftpReceiver:
 
 
 
-def run_cmd(tn, cmd: str, timeout: int = 30, prompt="#") -> str:
+def run_cmd(tn, cmd: str, timeout: int = 30, prompt=None) -> str:
     """执行一条命令并把输出读到提示符为止。
 
     关键：先排空 cookedq 里的残留提示符。否则上一步（如 su 确认）留下的 '#'
     会让 expect 立刻命中并返回空输出 —— 实测表现为 curl 明明存在却被判成
     "设备上没有 curl"。
+
+    prompt 默认 None = 按当前机型取（见 shell_prompts()）。以前默认写死
+    "#"，在提示符是 `~ $` 的 CMDC HX5-9saLite 上会让每条命令都干等到超时，
+    然后返回空串 —— 表现为「明明有 curl 却报没有 curl」。
     """
     try:
         tn.read_very_eager()
     except Exception:  # noqa: BLE001
         pass
     tn.write(cmd.encode() + b"\n")
-    return read_until_prompt(tn, [prompt.encode()], timeout=timeout)
+    prompts = [prompt] if prompt is not None else list(shell_prompts())
+    return read_until_prompt(tn, [p if isinstance(p, bytes) else p.encode()
+                                  for p in prompts], timeout=timeout)
 
+# 探测设备能力的统一写法：**命令成功才 echo 一个标记**，再用标记判真假。
+#
+# 为什么不用 `which curl; echo CURLEXIT=$?`：命令会被设备回显回来，回显里
+# 那个 `$?` 里的 `$` 会被提示符候选 `$` 命中 —— expect 在回显那一行就返回，
+# 真正的输出还没到，于是「明明装了 curl 也判成没有」。CMDC HX5-9saLite
+# （提示符 `~ $`）上实测踩过这个坑：备份直接报「设备上没有 curl」。
+# 现在的写法里整条命令不含任何提示符字符，回显不可能提前命中。
 def device_has_curl(tn) -> bool:
     """探测设备侧是否可用 curl（HTTP 方案的前提）。"""
-    out = run_cmd(tn, "which curl; echo CURLEXIT=$?", timeout=20)
-    return "CURLEXIT=0" in out
+    out = run_cmd(tn, "command -v curl >/dev/null 2>&1 && echo HAVE_CURL",
+                  timeout=20)
+    return "HAVE_CURL" in out
 
 def device_has_tftp(tn) -> bool:
     """探测设备侧是否可用 busybox tftp（烽火备份用）。"""
-    out = run_cmd(tn, "which tftp; echo TFTPEXIT=$?", timeout=20)
-    return "TFTPEXIT=0" in out
+    out = run_cmd(tn, "command -v tftp >/dev/null 2>&1 && echo HAVE_TFTP",
+                  timeout=20)
+    return "HAVE_TFTP" in out
 
 def device_has_wget(tn) -> bool:
     """探测设备侧是否可用 wget（只有下载能力，够用来取 stock2ubi）。"""
-    out = run_cmd(tn, "which wget; echo WGETEXIT=$?", timeout=20)
-    return "WGETEXIT=0" in out
+    out = run_cmd(tn, "command -v wget >/dev/null 2>&1 && echo HAVE_WGET",
+                  timeout=20)
+    return "HAVE_WGET" in out
 
 def device_has_download(tn) -> bool:
     """设备能否从主机下载文件（curl 或 wget 任一即可）。"""
@@ -2299,6 +2348,12 @@ def collect_device_info(tn):
     if PROFILE.family == "sg350h" and not info.get("SerialNumber"):
         _collect_sg_info(tn, info)
 
+    # CMDC HX5-9saLite：跟 SG350H 一样没有 cfgcli / fh_tool，但它的
+    # .gch 配置页不通用（sg350h_telnet 的登录流程在这台机器上会失败），
+    # 所以身份来源另走一套：网页 <title> + /tagparam/paramtag + /etc/version。
+    if PROFILE.family == "hx5":
+        _collect_hx5_info(tn, info)
+
     return info
 
 
@@ -2439,10 +2494,10 @@ def _backup_one_curl(tn, i, name, local_ip, backup_dir, port):
 
     cmd = (f"dd if=/dev/mtd{i} bs=1M 2>/dev/null | "
            f"curl -s -T - http://{local_ip}:{port}/{fname}")
-    drain(tn)                       # 先排空，避免上一步的 '#' 让它立刻返回
+    drain(tn)                       # 先排空，避免上一步的提示符让它立刻返回
     tn.write(cmd.encode() + b"\n")
     # 大分区（如 all_flash 236MB）需要更长时间，按大小给足超时
-    got = wait_for(tn, "#", timeout=max(60, _expected_size(i) // 1024 // 512))
+    got = wait_shell_prompt(tn, timeout=max(60, _expected_size(i) // 1024 // 512))
     if not got:
         print(f"[!] 读取 mtd{i} ({name}) 失败（等待提示符超时）")
         sys.exit(1)
@@ -2469,7 +2524,7 @@ def _backup_one_tftp(tn, i, name, local_ip, backup_dir, port):
            f"tftp -p -l - -r {fname} {hostport}")
     drain(tn)
     tn.write(cmd.encode() + b"\n")
-    got = wait_for(tn, "#", timeout=max(60, _expected_size(i) // 1024 // 512))
+    got = wait_shell_prompt(tn, timeout=max(60, _expected_size(i) // 1024 // 512))
     if not got:
         print(f"[!] 读取 mtd{i} ({name}) 失败（等待提示符超时）")
         sys.exit(1)
@@ -2718,6 +2773,7 @@ _MACHINE_MODULES = {
     "bel": ("machine_bel", "BelMachine"),
     "fh": ("machine_fh", "FhMachine"),
     "sg350h": ("machine_sg350h", "Sg350hMachine"),
+    "hx5": ("machine_hx5", "Hx5Machine"),
 }
 _machine_cache = {}
 
@@ -2918,6 +2974,17 @@ def sg_flash_flow(*a, **kw):
     return get_machine("sg350h").sg_flash_flow(*a, **kw)
 
 
+# ---- 转发：CMDC HX5-9saLite ----------------------------------------------
+# 这台机器目前只有两个动作：后门开 telnet、读设备身份。刷机还没做。
+
+def enable_telnet_via_backdoor(*a, **kw):
+    return get_machine("hx5").enable_telnet_via_backdoor(*a, **kw)
+
+
+def _collect_hx5_info(*a, **kw):
+    return get_machine("hx5")._collect_hx5_info(*a, **kw)
+
+
 def _unique_backup_dir():
     """生成不冲突的备份目录名（同一秒内多次运行 / GUI 里连续点两次时用得上）。"""
     base = f"backup_{time.strftime('%Y%m%d_%H%M%S')}"
@@ -2968,6 +3035,8 @@ def run_flow(args, confirm_flash=None):
     }[mode]
     if PROFILE.family == "sg350h" and mode == "flash":
         mode_desc = "开启 Telnet + 备份 + 刷过渡系统到 mtd3（危险！）"
+    if PROFILE.family == "hx5" and mode == "backup":
+        mode_desc = "开启 Telnet + 备份全部分区（15 个，约 512 MiB，不刷机）"
     print("=" * 60)
     print(f"  XG-040G-MD 工具 v{VERSION}  ·  运行模式: {mode} — {mode_desc}")
     print("=" * 60)
@@ -2981,6 +3050,11 @@ def run_flow(args, confirm_flash=None):
     if PROFILE.family == "sg350h" and mode not in ("telnet", "backup", "flash"):
         print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」、"
               f"「备份全部分区」与「刷过渡系统」，--mode {mode} 尚未适配。")
+        return
+
+    if PROFILE.family == "hx5" and mode not in ("telnet", "backup"):
+        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」与"
+              f"「备份全部分区」，--mode {mode} 尚未适配（刷机适配还没做）。")
         return
 
     # === 0. --reboot：只重启光猫然后退出 ===
@@ -3072,6 +3146,9 @@ def run_flow(args, confirm_flash=None):
         elif PROFILE.telnet_enable == "webgch":
             enable_telnet_via_gch(enable_wan=bool(args.get("sg_wan")),
                                   dry_run=bool(args.get("sg_dry_run")))
+        elif PROFILE.telnet_enable == "backdoor":
+            # HX5-9saLite：一个 GET 就完事，不需要登录配置页。
+            enable_telnet_via_backdoor(dry_run=bool(args.get("sg_dry_run")))
         elif PROFILE.supports_web_telnet:
             enable_telnet_via_web()
         else:

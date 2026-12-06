@@ -36,7 +36,13 @@ python3 gui.py
 
 ![星网锐捷 SG350H tab](应用截图-SG350H.png)
 
-第四个 tab（**TTL / XMODEM 救砖**）—— 不碰 telnet、不需要超级密码、也不需要
+第四个 tab（CMDC HX5-9saLite 移动版）—— 同样是 **一键开启 Telnet** 和
+**备份全部分区**，但开 Telnet 走的是设备自带的 `telnet.gch` 后门（一个
+GET，连登录都不用）；刷机还没适配：
+
+![CMDC HX5-9saLite tab](应用截图-HX5.png)
+
+第五个 tab（**TTL / XMODEM 救砖**）—— 不碰 telnet、不需要超级密码、也不需要
 网络，一条 USB-TTL 线直接把 U-Boot 送进内存：
 
 ![TTL / XMODEM 救砖 tab](应用截图-救砖.png)
@@ -771,7 +777,7 @@ python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
 
 | 分区 | 什么时候写 | 写什么 |
 |---|---|---|
-| mtd7 `others` | **仅当**启动槽标记是 B 槽时 | 自带的归零版 `mtd7.bin` |
+| mtd7 `others` | **仅当**启动槽标记是 B 槽时 | 自带的归零版 `sg350h-mtd7.bin` |
 | mtd3 `kernel0` | 每次都写 | `sg350h过渡固件.itb.bin` |
 
 `mtd1`（`boot`/U-Boot）从头到尾不会被写，B 槽 `mtd6` 的原厂内核也不会动。
@@ -781,12 +787,12 @@ python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
 `mtd6`。设备只要升级过一次就会被置成 `1`，这时不重置，重启进的还是 B 槽
 原厂系统，过渡系统写了也进不去。
 
-**为什么必须用自带的 mtd7.bin、不能用备份的那份**：备份里 `BootImageNum`
+**为什么必须用自带的 `sg350h-mtd7.bin`、不能用备份的那份**：备份里 `BootImageNum`
 就是 `1`（正是它需要被重置的原因），写回去等于没做。自带这份是归零版
 （`BootImageNum=0x00000000`、`LastBooting=0x00000000`，并抹掉两个
 `ImageXStatus` 字段），与备份那份额外差 50 个字节。
 
-自带 mtd7.bin 的样子（6 MiB 里只有 132 个字节不是 `0xFF`）：
+自带 `sg350h-mtd7.bin` 的样子（6 MiB 里只有 132 个字节不是 `0xFF`）：
 
 ```
 00000000  UpModeInfo=0x00000040,BootImageNum=0x00000000,
@@ -806,7 +812,7 @@ python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
    不存在、`upgradetest` 被裁掉、`/tagparam/flag_type` 的 `current` 是
    状态计数（实测 `317`）而不是槽号——所以只认 mtd7 头部那行。
 2. 槽号是 `1` → 先 `dd` 原厂 mtd7 到 `/tmp/sg_mtd7_orig.bin` 并核对大小与
-   SHA256（拿不到就不继续）；再上传归零版 mtd7.bin → `flash_eraseall
+   SHA256（拿不到就不继续）；再上传归零版 `sg350h-mtd7.bin` → `flash_eraseall
    /dev/mtd7` → `nandwrite -p /dev/mtd7` → 回读整片比对 SHA256
    （最多轮询 120 秒）
 3. 过渡固件先在本机验：头 16 字节必须是
@@ -848,7 +854,70 @@ python3 flash.py --model sg350h --mode flash     # 会先自动备份，再刷 m
 实测是 `1`**（`BootImageNum=0x00000001`）—— 所以 mtd7 重置是必经步骤、不是
 可选步骤，跳过去就会优先从坏槽启动。
 
-## TTL / XMODEM 救砖（第四个 tab）
+## CMDC HX5-9saLite（移动版，第四个 tab）
+
+界面：第四个 tab，填好四项（光猫地址、网页超级账号/密码、telnet 密码），
+点「① 一键开启 Telnet」或「② 备份全部分区」。
+
+> **这一版只做两件事：开 Telnet、备份。** 刷机（过渡系统 / 正式固件）还没
+> 适配 —— 分区布局与 SG350H 逐字节一致，但**固件不通用**，别拿 SG350H 的
+> 镜像往这台机器上刷。
+
+### 硬件：和 SG350H 是同一套
+
+| 项 | 值 |
+| --- | --- |
+| 主控 | 中兴 ZX279133（双核 A53） |
+| 内存 / 闪存 | 512 MiB / 256 MiB 并口 NAND |
+| `/proc/mtd` | 15 个分区，与 SG350H **逐字节一致**（mtd0 整片 256 MiB、mtd3 kernel0 32 MiB、mtd7 others 6 MiB……） |
+| Telnet 账号 | `CMCCAdmin` / `aDm8H%MdA`（登录后是受限用户 uid=108，`su root` 用同一密码） |
+| 该机型丝印 | `TAGH0201` / `CMDC` / `/etc/version` = `V32.AA1.04_20241012140645_45f1bc` |
+
+**为什么单独一个 tab**：硬件一样，但固件和开 Telnet 的路子完全不同 ——
+SG350H 要登录 `.gch` 配置页、抓第二个 session_token、提交 AES 加密表单；
+这台机器只要对 `/telnet.gch` 发一个带参数的 GET，连登录都不用。放同一页
+用户会分不清哪句话适用于自己。
+
+### 开 Telnet：一个 GET 就完事
+
+```text
+http://192.168.1.1/usr=CMCCAdmin&psw=aDm8H%25MdA&cmd=1&telnet.gch
+```
+
+页面里出现 `TelnetSet Success!` 就是开了（HTTP 200 本身不算判据 —— 这也是
+为什么程序去正文里找这个字符串，而不是看见 200 就报成功）。
+
+两处实现细节：
+
+1. **密码两种编码都试**：`%` 在 URL 里要写成 `%25`，但设备端解析器有的版本
+   会再解一次码。实测两种写法都能成功，所以按「编码后的在前」的顺序试，
+   第一个成功就停。
+2. **端口没起来就补发一次 `cmd=1`**：反复 toggle 之后会出现「端口 OPEN 但只
+   回显、不吐 `login:`」，这是设备 telnetd 卡住了，再发一次就好，不用断电。
+
+**这个开关不持久化** —— 它只作用于运行时的 telnetd 进程，设备断电/重启后
+Telnet 又变回关闭，下次操作前要重新点一次。同理，别指望「开一次管一辈子」。
+
+### 备份：和 SG350H 同一套 dd | curl
+
+15 个分区、合计 512 MiB，走 `dd if=/dev/mtdN | curl -s -T - http://<本机>:<端口>/...`
+流式回传，不在设备上落任何临时文件（`/tmp` 只有 160 MiB，放不下 256 MiB 的
+整片镜像）。每个分区比大小、算 SHA256，写进 `device.json`。
+
+**一处机型差异**：这台机器的 shell 提示符始终是 `~ $`（su 成功后也不变），
+不是 `#`。所以「等提示符判断命令结束」不能写死 `#`，否则每条命令都白等到
+超时 —— 表现成「明明有 curl 却报没有 curl」「分区表读空」。现在提示符由
+`models.py` 里的 `shell_prompts` 按机型给，`flash.shell_prompts()` 读它。
+
+命令行：
+
+```bash
+python3 flash.py --model hx5 --mode telnet    # 只开 Telnet
+python3 flash.py --model hx5 --mode backup    # 开 Telnet + 备份 15 个分区
+python3 flash.py --model hx5 --mode backup --sg-dry-run   # 开 Telnet 那步只打印不发送
+```
+
+## TTL / XMODEM 救砖（第五个 tab）
 
 > **这一节讲的是新功能。** 早期版本里那个「走 TTL 串口」勾选框（把串口当成
 > telnet 的替代通道去备份/刷机）**已经作废、并从界面上撤掉了**，原因见本节
@@ -1323,6 +1392,21 @@ su user_ftp                     → Password: 输入 j3ba73@8
 | [atf-airoha](https://github.com/Ansuel/atf-airoha) | Ansuel | ARM Trusted Firmware 的 Airoha 移植 —— BL2 怎么识别闪存、用几位 ECC，全在这份代码里 |
 | [make_airoha_atf](https://github.com/xinyooo/make_airoha_atf) | xinyooo | 自己编译上面那份 ATF 用的工具与环境 |
 
+### 机型教程与实测记录
+
+开 Telnet、备份这类「怎么跟原厂系统说话」的活儿，基本都是从别人先写出来的
+教程里抠出来的。这几篇是直接的来源：
+
+| 文档 | 作者 | 本工具跟它的关系 |
+|---|---|---|
+| [ttl-flash-hx5-9salite.md](https://github.com/fxfall/ZWRT/blob/master/docs/ttl-flash-hx5-9salite.md) | fxfall（ZWRT） | **HX5-9saLite 的权威刷机文档**：ZX279133 主控、15 个分区的用途与偏移、`conf@00180491` 这个 FIT 节点、以及「boot / others / parameter tags / GN25L95_datas 四个分区绝对不许擦」这条红线，全部来自这份。本工具 HX5 的备份范围、以及「刷机暂时不做」的判断，都按它来 |
+| [hx5-9salite-openwrt 刷机说明](https://github.com/TW20022/hx5-9salite-openwrt/blob/main/firmware/%E5%88%B7%E6%9C%BA%E8%AF%B4%E6%98%8E.md) | TW20022 | **HX5 开 Telnet 的路子**：`/usr=CMCCAdmin&psw=...&cmd=1&telnet.gch` 这个后门、`TelnetSet Success!` 这个页面标记、两种密码编码写法、以及「端口开了但不吐 `login:` 就再发一次 `cmd=1`」这条经验，都是从它学来的。它走的是另一条刷机路线（TFTP + U-Boot 重刷），本工具没采用，但开 Telnet 这一层完全一致 |
+| [SG350H 刷机教程（恩山）](https://www.right.com.cn/forum/forum.php?mod=viewthread&tid=8499489&highlight=sg350h) | 恩山论坛 | **SG350H 过渡系统那七步**的来源：什么时候重置启动槽 mtd7、过渡系统写进 mtd3、写完之后怎么进过渡系统。本工具只做第 4、5 步，边界也是照着它划的 |
+
+顺带说一句：HX5 的 `/proc/mtd` 跟 SG350H **逐字节一致**（同样的 15 个分区、
+同样的偏移），但**固件不通用**。这一点是实测出来的 —— 两台机器的原厂系统
+不一样，只是分区布局沿用了同一套方案。
+
 ### 排查与救砖（华邦 ECC 那一课）
 
 - **lyq1996** —— 在 [uboot-an758x issue #21](https://github.com/pbs05/uboot-an758x/issues/21)
@@ -1407,7 +1491,7 @@ su user_ftp                     → Password: 输入 j3ba73@8
 
 ### 代码结构：机型动作在 `machine_*.py`
 
-三个机型的刷机 / 开服务动作**已经按机型分文件**，改某个机型只要读它对
+各机型的刷机 / 开服务动作**已经按机型分文件**，改某个机型只要读它对
 应的那个文件，不必在 `flash.py` 的几千行里翻：
 
 | 文件 | 内容 |
@@ -1416,6 +1500,7 @@ su user_ftp                     → Password: 输入 j3ba73@8
 | `machine_bel.py` | 贝尔 XG-040G-MD / XG-140G-MD：`_web_*` 全家桶、刷 U-Boot、stock2ubi |
 | `machine_fh.py` | 烽火 HG5585F：fh_tool 开 Telnet、factory 1 MiB 镜像 |
 | `machine_sg350h.py` | 星网锐捷 SG350H：`.gch` 开 Telnet、mtd7 启动槽、mtd3 过渡系统 |
+| `machine_hx5.py` | CMDC HX5-9saLite：`telnet.gch` 后门开 Telnet、设备身份读取（刷机未做） |
 | `flash.py` | 只剩命令行解析、`run_flow` 主流程、MTD 表和公共工具，以及一层**门面转发** |
 
 `flash.py` 用 `get_machine(family)` 懒加载对应子类，并把 `web_base()`、

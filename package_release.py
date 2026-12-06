@@ -65,7 +65,7 @@ UBOOT_DIR = "uboot-bin"
 # 少一个，界面上「③ 刷过渡系统到 mtd3」就点不动，所以跟着 zip 一起发。
 # 注意：只有这两个。sysupgrade 的正式固件不在这里 —— 那一步在过渡系统里
 # 由用户自己刷，本工具不代做。
-SG_FILES = ("mtd7.bin", "sg350h过渡固件.itb.bin")
+SG_FILES = ("sg350h-mtd7.bin", "sg350h过渡固件.itb.bin")
 
 RELEASE_DIR = "release"
 

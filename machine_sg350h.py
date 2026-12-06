@@ -179,7 +179,26 @@ class Sg350hMachine(Machine):
 
         查找顺序与 find_stock2ubi 一致（**工具目录优先**，方便用户自行替换）：
         exe 目录 → PyInstaller 解包目录 → 本模块目录 → 当前目录。
+
+        从 config.ini 的 [sg] transition_file / mtd7_file 读进来的值允许是
+        文件名，也允许是路径（用户把固件放在别的盘里）：
+          · 纯文件名 → 按上面四个目录挨个找；
+          · 带目录的路径 → **先按原样** stat（绝对路径直接用；相对路径相对
+            当前工作目录），找不到再退化成用 basename 按四个目录找。
+        退化这一步是有意的：写错一个目录名不该让「文件明明就在 exe 旁边」
+        的场景失败，而多找一次几乎没有成本。
         """
+        if not filename:
+            return None
+        filename = str(filename).strip()
+        seps = [os.sep] + ([os.altsep] if os.altsep else [])
+        if os.path.isabs(filename) or any(s and s in filename for s in seps):
+            if os.path.isfile(filename):
+                return os.path.abspath(filename)
+            filename = os.path.basename(filename.replace("\\", "/"))
+            if not filename:
+                return None
+
         cands = []
         if getattr(sys, "frozen", False):
             cands.append(os.path.dirname(os.path.abspath(sys.executable)))
