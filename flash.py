@@ -3110,6 +3110,29 @@ def run_flow(args, confirm_flash=None):
               f"与「刷过渡系统」，--mode {mode} 尚未适配。")
         return
 
+    # === 0-0. 刷机模式：先在本机确认固件文件在，再去连设备 ===
+    #
+    # 以前要等开完 telnet、跑完备份、问到「请输入 YES」之后才发现文件不在
+    # （2026-12-07 真机实测就是这样，白等一轮）。文件是本机的，没理由不先查。
+    if mode == "flash" and PROFILE.family in ("sg350h", "hx5"):
+        if PROFILE.family == "hx5":
+            missing = [n for n in (HX5_TRANSITION_FILE,) if not find_hx5_file(n)]
+            hint = ("  · %s（ZWRT 的 immortalwrt-zte-zx279133-cmdc_hx5-9salite-"
+                    "initramfs.itb 改名后放进来）" % HX5_TRANSITION_FILE)
+        else:
+            missing = [n for n in (SG_TRANSITION_FILE, SG_MTD7_FILE)
+                       if not find_sg_file(n)]
+            hint = ("  · %s（过渡系统 initramfs）\n  · %s（归零版 mtd7）"
+                    % (SG_TRANSITION_FILE, SG_MTD7_FILE))
+        if missing:
+            print(f"[!] 找不到刷机文件：{'、'.join(missing)}")
+            print(f"[!] 请把下面这些放到程序同目录（或 exe 所在目录）：")
+            print(hint)
+            print("[!] 文件名/路径可以在 config.ini 的 [%s] 段里改。"
+                  % ("hx5" if PROFILE.family == "hx5" else "sg"))
+            print("[*] 未连接设备、未做任何写入。")
+            return
+
     # === 0. --reboot：只重启光猫然后退出 ===
     if args.get("reboot"):
         print("[*] --reboot 模式：仅重启光猫（清掉所有网页会话 / telnet 锁定）")
