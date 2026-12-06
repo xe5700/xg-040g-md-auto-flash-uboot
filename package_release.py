@@ -8,7 +8,7 @@
 产出（都在 dist 目录下）：
   1. dist/xe-pon-flash-toolkit-v<版本>.zip
      解压即用的完整包：exe + tcboot.bin + an758x-stock2ubi + uboot-bin/
-     + 星网锐捷 SG350H 的 mtd7.bin 与过渡固件（存在才带，见 SG_FILES）。
+     + 星网锐捷 SG350H 的 sg350h-mtd7.bin 与过渡固件（存在才带，见 SG_FILES）。
      uboot-bin/ 是 uboot_release.py 下好的 U-Boot 合集（修改版 / 官方版 /
      loong1996 三个子目录），界面的「自动查找」就在 exe 同级的这个目录里找
      FIP，所以跟着 zip 一起发，用户不用自己再去上游 Release 里翻。
