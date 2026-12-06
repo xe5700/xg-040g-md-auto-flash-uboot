@@ -399,7 +399,10 @@ class Hx5Machine(Machine):
             out = self.f.run_cmd(tn, cmd, timeout=30)
             m = re.search(r"BootImageNum=(0x[0-9a-fA-F]+|\d+)", out)
             if m:
-                head = out.strip()
+                # 只留真正那一行：run_cmd 返回的是原始回显，把命令和提示符
+                # 一起打印出来很难看（真机上实测 head 里混着 `~ $`）。
+                head = next((ln.strip() for ln in out.splitlines()
+                             if "BootImageNum=" in ln), out.strip())
                 raw = m.group(1)
                 slot = None
                 try:
@@ -410,8 +413,12 @@ class Hx5Machine(Machine):
                 flag = ""
                 fout = self.f.run_cmd(tn, "cat /tagparam/flag_type 2>/dev/null",
                                       timeout=20)
-                if fout.strip():
-                    flag = fout.strip()
+                cand = [ln.strip() for ln in fout.splitlines() if ln.strip()]
+                cur = [ln for ln in cand if re.match(r"^current\s*:", ln)]
+                if cur:
+                    flag = cur[0]
+                elif cand:
+                    flag = cand[0]
                 return slot, head, flag
         return None, head, ""
 

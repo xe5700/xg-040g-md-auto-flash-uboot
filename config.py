@@ -376,7 +376,10 @@ def apply_sg_to_flash(cfg, flash):
     import device as device_mod
     import models as models_mod
     m = models_mod.get("sg350h")
+    # telnet_username 同上：SG350H 的账号固定是 admin，别让 [telnet] 里的
+    # 贝尔账号（user / useradmin）排到前面去白试一次。
     device_mod.configure_device("sg350h", overrides={
+        "telnet_username": m.telnet_user,
         "router_ip": cfg.get("sg", "router_ip", fallback="").strip(),
         "super_username": cfg.get("sg", "super_username", fallback="").strip(),
         "super_password": cfg.get("sg", "super_password", fallback="").strip(),
@@ -418,7 +421,12 @@ def apply_hx5_to_flash(cfg, flash):
     import device as device_mod
     import models as models_mod
     m = models_mod.get("hx5")
+    # telnet_username 必须显式写上机型账号：config.ini 的 [telnet] username
+    # 是贝尔那套留下的（user / useradmin），不覆盖会被当成「用户明确指定」
+    # 排到候选第一位，登录时先拿错账号试 —— 真机上实测白烧一次认证机会
+    # （HX5 连错三次锁一段时间）。机型固定账号就该是唯一候选。
     device_mod.configure_device("hx5", overrides={
+        "telnet_username": m.telnet_user,
         "router_ip": cfg.get("hx5", "router_ip", fallback="").strip(),
         "super_username": cfg.get("hx5", "super_username", fallback="").strip(),
         "super_password": cfg.get("hx5", "super_password", fallback="").strip(),
