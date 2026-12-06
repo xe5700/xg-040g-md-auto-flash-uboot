@@ -1801,6 +1801,9 @@ class TempFileServer:
         })
         self.httpd, self.port, self._fallback_note = self._bind(
             handler, self.requested_port, self.bind_ip, scan)
+        # 供 start()/stop() 判断「是不是已经起过了」。必须是实例属性：
+        # HTTP_PORT_SCAN 会让同一个对象在端口顺延时被复用。
+        self._thread = None
 
     @staticmethod
     def _bind(handler, preferred, bind_ip, scan):
@@ -1835,19 +1838,52 @@ class TempFileServer:
                       f"范围内都绑不上（最后一个错误：{last}）")
 
     def start(self):
+        """启动后台线程；**重复调用是安全的**（已经在跑就直接返回）。
+
+        为什么必须幂等：`start_temp_server()` 在返回前已经 start() 过一次，
+        而调用方又几乎都是 `with start_temp_server(...) as srv:` ——
+        `__enter__` 会再 start() 一次。以前这里没有判断，于是同一个 httpd
+        上跑起**两个** serve_forever 线程：
+
+          1. `shutdown()` 只等到其中一个退出，退出时 socketserver 会把
+             `__shutdown_request` 重置回 False，另一个线程因此永远不退出；
+          2. 那个线程随后被 `server_close()` 关掉 fd，但它可能正卡在
+             accept()/select() 上 —— 在 Linux 上「关掉别人正在 accept 的
+             监听 fd」不会唤醒对方，内核仍保留 LISTEN 套接字。
+             结果就是：**端口一直被占着**，下一次刷机绑不上 → 顺延到
+             8081、8082……并写进 config.ini，越刷越大。
+        """
+        if self._thread is not None:
+            return self
         self._thread = threading.Thread(target=self.httpd.serve_forever,
                                         name="http-file-server", daemon=True)
         self._thread.start()
         return self
 
     def stop(self):
+        """停止服务并**确保端口被释放**；重复调用、没 start 过都是安全的。"""
+        # shutdown() 内部是 `__is_shut_down.wait()`，而那个 Event 只在
+        # serve_forever 的 finally 里 set —— 没 start 过就调它会**永久阻塞**。
+        if self._thread is not None:
+            try:
+                self.httpd.shutdown()
+            except Exception:
+                pass
+            try:
+                self._thread.join(timeout=3)
+            except Exception:
+                pass
+            self._thread = None
         try:
-            self.httpd.shutdown()
             self.httpd.server_close()
         except Exception:
             pass
-        if self._thread:
-            self._thread.join(timeout=3)
+        # 再 close 一次兜底：server_close() 抛异常时监听套接字就泄漏了
+        # （端口占用的根源）。
+        try:
+            self.httpd.socket.close()
+        except Exception:
+            pass
 
     def __enter__(self):
         return self.start()
