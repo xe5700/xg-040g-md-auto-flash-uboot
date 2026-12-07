@@ -949,6 +949,48 @@ python3 flash.py --model hx5 --mode backup --sg-dry-run   # 开 Telnet 那步只
 5. **回读校验**：把 mtd3 读回来算 SHA256，和固件比对。
 6. `sync` → `reboot`。
 
+#### 编译这一版固件时的坑：FIT 里的配置节点名必须是本机 VID
+
+真机上踩过一次，值得单独写一段。
+
+ImmortalWrt / ZWRT 给 zte 机型打包时，`target/linux/zte/image/pon-onus.mk` 里用
+`DEVICE_DTS_CONFIG := conf@XXXXXXXX` 指定「用哪个配置节点」。这个 8 位十六进制
+就是 `ZXIC SOFT VID`（`conf@00180191` 对应 VID `0x00180191`），而它**因板子批次
+而异**。如果照抄了别人的值，编译出来的 FIT 里只有那一个配置节点，那么在这台
+机器上 U-Boot 会：
+
+```
+[INFO] ZXIC SOFT VID: 0x00180191          ← 本机 VID
+## Loading kernel from FIT Image at 88000000 ...
+Could not find configuration node          ← 找 conf@00180191，FIT 里没有
+ERROR: can't get kernel image!
+failed to boot kernel
+```
+
+即：**不是 kernel panic、不是文件损坏、也不是容器格式不对**（480 字节中兴头 +
+FIT 都被正常解析了），只是配置节点名对不上，`bootm` 拿不到 kernel/ramdisk。
+原厂那份 FIT 里一次塞了 **40 个** `conf@` 变体（`conf@00180191`、`conf@00180491`、
+`conf@00080191`……），所以哪块板子都能启动。
+
+两个办法：
+
+1. 编译前把 `DEVICE_DTS_CONFIG` 改成**本机**的值。查法：串口启动日志里
+   `[INFO] ZXIC SOFT VID: 0x…`，或者 `devmem`/`hexdump` 读 `others` 分区
+   +0x400000 处的 `ZXICVID`（紧跟的 4 字节就是 VID，小端）。
+2. 已经编译好了、不想重编：把 FIT 里 `conf@00180491` 两处（`configurations`
+   的 `default` 和子节点名，等长）替换成 `conf@00180191`，再用公版打包脚本重新
+   算头 CRC：
+
+   ```bash
+   python3 target/linux/zte/mkfw/zte-onu-mkfw.py \
+       immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb \
+       hx5过渡固件.itb.bin --slot-size 0x2000000 \
+       -v "ImmortalWrt r26842-4c7ede7" -p "HX5-9saLite"
+   ```
+
+   本工具这边已经踩过这个坑，仓库里现在带的是**改好配置名**的版本；但你自己
+   重新编译时请改成自己机器的 VID，别照抄。
+
 刷完等它起来，浏览器开 `http://192.168.1.1`（过渡系统里 root 无密码），
 把 `immortalwrt-zte-zx279133-cmdc_hx5-9salite-squashfs-sysupgrade.bin` 传进去：
 
@@ -1008,6 +1050,86 @@ python3 flash.py --model hx5 --mode slot --hx5-slot 0   # 回过渡系统（A �
 > ⚠️ 这一招的前提是**机器还能联网**：`slot` 模式也是走 telnet + HTTP 传那
 > 128 KiB。如果 A 槽的内核直接 panic、网络起不来，改槽号这条路就走不通，
 > 只能上 TTL（见下一节），在 zxboot 里把 kernel0 擦掉让它退回 B 槽。
+
+### mtd7 里的 profile 丢了怎么救（真机上踩到过）
+
+**现象**（串口）：启动日志里没有 `BootImageNum=0x…` 那一行，反而在很前面就
+出现
+
+```
+get board_info_id by fdt,the phy_id is 0x80001
+can't find this index!
+```
+
+然后在 U-Boot 里读 mtd7 起始块，`md.b 0x88000000` 全 `FF`。
+设备里 `strings /dev/mtd7 | grep BootImageNum` 也是空的。
+
+**原因**：过渡系统起不来（比如 FIT 里的配置节点名不对，见下面那条教训）时，
+zxboot 会走「自愈」分支去改 `others` 分区首块的 profile 来切槽；**如果它在
+「擦掉」和「写入」之间断电，这个块就留在擦除态（全 FF）**。槽号没了，zxboot
+退回默认值，又会去启动那个起不来的 A 槽。
+
+**恢复**：profile 只有 94 字节文本，不需要 TFTP、不需要任何文件传输，在
+U-Boot 里用 `mw.l` 把这 94 字节写回即可。下面这份直接把
+`BootImageNum` 写成 `1`（启动 B 槽 = 原厂 kernel1）：
+
+```
+mw.b 0x88000000 0xff 0x20000
+mw.l 0x88000000 0x6f4d7055
+mw.l 0x88000004 0x6e496564
+mw.l 0x88000008 0x303d6f66
+mw.l 0x8800000c 0x30303078
+mw.l 0x88000010 0x34303030
+mw.l 0x88000014 0x6f422c30
+mw.l 0x88000018 0x6d49746f
+mw.l 0x8800001c 0x4e656761
+mw.l 0x88000020 0x303d6d75
+mw.l 0x88000024 0x30303078
+mw.l 0x88000028 0x30303030
+mw.l 0x8800002c 0x6f442c31
+mw.l 0x88000030 0x6f6c6e77
+mw.l 0x88000034 0x74536461
+mw.l 0x88000038 0x3d657461
+mw.l 0x8800003c 0x30307830
+mw.l 0x88000040 0x30303030
+mw.l 0x88000044 0x4c2c3330
+mw.l 0x88000048 0x42747361
+mw.l 0x8800004c 0x69746f6f
+mw.l 0x88000050 0x303d676e
+mw.l 0x88000054 0x30303078
+mw.l 0x88000058 0x30303030
+mw.l 0x8800005c 0xffff2c30
+md.b 0x88000000 0x60
+nand erase 0x4200000 0x20000
+nand write 0x88000000 0x4200000 0x20000
+```
+
+`md.b` 那一行必须能读出
+
+```
+UpModeInfo=0x00000040,BootImageNum=0x00000001,DownloadState=0x00000003,LastBooting=0x00000000,
+```
+
+对不上就别往下写。如果 `nand erase` 报 `MTD Erase failure: -22`，说明这块**本来
+就是擦除态**，跳过 erase 直接 `nand write` 也能写进去（NAND 允许往空页编程）。
+
+`ZXICVID` 在 `others` 分区 +0x400000（flash `0x4600000`），如果那块也丢了，
+在同一套流程里用这三行补回去（值 `0x00180191` 用 `ZXIC soft vid` 换）：
+
+```
+mw.b 0x88000000 0xff 0x20000
+mw.l 0x88000000 0x4349585a
+mw.l 0x88000004 0x00444956
+mw.l 0x88000008 0x00180191
+nand erase 0x4600000 0x20000
+nand write 0x88000000 0x4600000 0x20000
+```
+
+**教训（写进代码了）**：`--mode slot` 的刷写入口现在会先判断这个块是不是全
+FF；是的话直接中止，打印现场和恢复步骤，一个字节都不写，绝不猜着擦。
+
+> ⚠️ 从 `nand erase` 到 `nand write` 完成之间不要断电 —— 这正是这次丢 profile
+> 的成因。
 
 ## TTL / XMODEM 救砖（第五个 tab）
 

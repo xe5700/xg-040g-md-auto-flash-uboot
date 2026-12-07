@@ -387,6 +387,36 @@ class Hx5Machine(Machine):
         print(f"[✓] 上传完成（{got} 字节）")
         return True
 
+    def _hx5_profile_blank(self, tn):
+        """mtd7 第一个块是不是空的（全 FF）。
+
+        真机上遇到过：过渡系统起不来、zxboot 自愈去改这个块，在「擦掉 → 写入」
+        之间断电，块就留在擦除态。这时 strings 什么都读不到，必须让用户先用
+        U-Boot 重建，绝不能当成「命令没跑通」重试擦写。
+        """
+        out = self.f.run_cmd(
+            tn, "dd if=/dev/mtd7 bs=512 count=1 2>/dev/null "
+                "| tr -d '\\000\\377' | wc -c", timeout=20)
+        m = re.search(r"(?<![\w=])(\d+)\s*$", out.strip())
+        return bool(m) and int(m.group(1)) == 0
+
+    def _hx5_explain_missing_profile(self, tn):
+        """读不到 BootImageNum 时，把现场说清楚（尤其是「块被清空」这种）。"""
+        if self._hx5_profile_blank(tn):
+            print("[✗] mtd7 第一个 128 KiB 块是空的（全 FF）：启动配置丢了。")
+            print("    这台机器踩过一次：过渡系统起不来 → zxboot 自愈去改这个块 →")
+            print("    在「擦掉」和「写入」之间断电，块就留在擦除态。")
+            print("    设备此时没有槽号可读，本工具不知道从哪启动，也不会去猜着擦写。")
+            print("    恢复只能在 U-Boot（串口）里做，直接重建这 94 字节的文本：")
+            print("      mtd7 起始 0x4200000（+0x20000 一块），ZXICVID 在 0x4600000；")
+            print("      dd if=/dev/mtd7 … 读不到东西时，用 `mw.l` 按字节写回")
+            print("      UpModeInfo/BootImageNum/DownloadState/LastBooting 四个字段。")
+            print("    完整命令见 README「HX5 profile 丢了怎么救」。")
+        else:
+            print("[!] strings 里没有 BootImageNum，但块不是空的。")
+            print("    先手动看一眼：dd if=/dev/mtd7 bs=512 count=1 | hexdump -C")
+            print("    内容和 README 里写的四个字段对不上就别动 NAND。")
+
     def _hx5_read_boot_slot(self, tn):
         """读 mtd7 头部的 BootImageNum，返回 (槽号, 头行, flag_type 文本)。
 
@@ -438,8 +468,8 @@ class Hx5Machine(Machine):
                   f"（这里的 current 是状态计数，不是槽号）")
 
         if slot is None:
-            print("[!] 读不出 BootImageNum，为安全起见不继续。")
-            print("[!] 请先手动确认：strings /dev/mtd7 | grep BootImageNum")
+            self._hx5_explain_missing_profile(tn)
+            print("[!] 读不出 BootImageNum，为安全起见不继续（一个字节都没写）。")
             return False, False
 
         if slot == 0:
@@ -484,8 +514,8 @@ class Hx5Machine(Machine):
                   f"（current 是状态计数，不是槽号）")
 
         if slot is None:
-            print("[!] 读不出 BootImageNum，为安全起见不改。")
-            print("[!] 先手动确认：strings /dev/mtd7 | grep BootImageNum")
+            self._hx5_explain_missing_profile(tn)
+            print("[!] 读不出 BootImageNum，为安全起见不改（一个字节都没写）。")
             return False
         if slot == target:
             print(f"[✓] 现在就是槽 {target}，不需要改 mtd7。")
