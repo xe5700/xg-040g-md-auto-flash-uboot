@@ -1,4 +1,4 @@
-    #!/usr/bin/env python3
+#!/usr/bin/env python3
 """邪恶的光猫刷机工具箱 · 图形界面
 
 只用 Python 标准库 tkinter，不需要额外安装依赖（Windows 版 exe 也是这套）。
@@ -1109,22 +1109,27 @@ class App:
             outer, text="参数（保存在 config.ini 的 [hx5]）", padding=8)
         acct.pack(fill="x")
 
+        # 只需要网页超级账号/密码：这台机器上 telnet 登录账号就是它，
+        # 登录密码相同，`su root` 的密码也相同 —— 没有「另一套凭据」。
+        # 所以界面上不提供单独的 telnet 密码输入框（以前那行是照抄别的
+        # 机型留下的，容易让人以为还要再填一次）。
         rows = [
             ("hx5", "router_ip", "光猫地址", False,
              "光猫的管理地址，默认 192.168.1.1"),
             ("hx5", "super_username", "网页超级账号", False,
-             "默认 CMCCAdmin；后门 URL 里的 usr 就是它"),
+             "默认 CMCCAdmin；telnet 登录账号、后门 URL 里的 usr 都是它"),
             ("hx5", "super_password", "网页超级密码", False,
-             "默认 aDm8H%MdA；同时用于 telnet 里 su root 提权"),
-            ("hx5", "telnet_password", "telnet 登录密码", True,
-             "账号固定 CMCCAdmin；默认与超级密码相同"),
+             "默认 aDm8H%MdA；telnet 登录密码、su root 的密码都是它"),
+            ("hx5", "transition_file", "过渡固件文件名", False,
+             "默认 hx5过渡固件.itb.bin；放程序同目录，或直接写绝对路径"),
         ]
         self._build_account_rows(acct, rows)
 
         ttk.Label(
             outer, foreground="#666", justify="left", wraplength=940,
-            text="telnet 账号由设备固定为 CMCCAdmin，界面上不提供修改。"
-                 "登录后是受限用户（uid=108），要 su root 才能读分区表。"
+            text="这台机器的 telnet 账号 = 网页超级账号，登录密码也相同；"
+                 "登录后是受限用户（uid=108），`su root` 的密码还是它 —— "
+                 "所以上面填一次超级账号/密码就够了，不需要另填 telnet 密码。"
         ).pack(anchor="w", pady=(6, 0))
 
         ops = ttk.LabelFrame(

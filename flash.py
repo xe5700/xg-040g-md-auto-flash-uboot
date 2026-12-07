@@ -524,6 +524,26 @@ def _mtd_pairs():
         return [(p["index"], _safe_mtd_name(p["name"])) for p in MTD_TABLE]
     return [(i, _safe_mtd_name(n)) for i, n in enumerate(MTD_PARTITIONS)]
 
+def device_fingerprint(info):
+    """没有序列号时的稳定设备身份：机型 + 软件版本 + 主机名 + 分区表签名。
+
+    HX5 被重置后 `/tagparam/paramtag` 是 0 字节 → SN 读不到；br0 的 MAC 是
+    本地管理地址、**每次启动都会变**（真机实测）。以前「同序列号才跳过备份」
+    在这台机器上永远不成立，于是一次刷机重传 500 MiB、连备三份。
+
+    这三样在同一台机器+同一固件下稳定，换机型/换固件会变，够区分备份归属了。
+    """
+    parts = ";".join(
+        f"{i}:{name}:{MTD_SIZES.get(i, '')}" for i, name in _mtd_pairs())
+    base = "\n".join([
+        str(info.get("ModelName") or ""),
+        str(info.get("SoftwareVersion") or ""),
+        str(info.get("Hostname") or ""),
+        parts,
+    ])
+    return hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
+
+
 def format_mtd_table(table):
     """把分区表格式化成人类可读的多行文本。"""
     return "\n".join(
@@ -2398,6 +2418,8 @@ def collect_device_info(tn):
     if PROFILE.family == "hx5":
         _collect_hx5_info(tn, info)
 
+    # 没有序列号的机型（HX5 重置后就是这样）靠指纹认设备，写进 device.json。
+    info["DeviceFingerprint"] = device_fingerprint(info)
     return info
 
 
@@ -2445,12 +2467,25 @@ def verify_backup_complete(backup_dir, info):
     manifest = load_manifest(backup_dir)
     if not manifest:
         return False, "缺少或无法解析 " + DEVICE_MANIFEST
-    old_sn = (manifest.get("device") or {}).get("SerialNumber")
-    new_sn = info.get("SerialNumber")
-    if not old_sn or not new_sn:
-        return False, f"序列号缺失（清单 {old_sn!r} / 当前 {new_sn!r}），无法确认是同一台设备"
-    if old_sn != new_sn:
-        return False, f"序列号不同（清单 {old_sn} / 当前 {new_sn}）"
+    old_dev = manifest.get("device") or {}
+    old_sn = (old_dev.get("SerialNumber") or "").strip()
+    new_sn = (info.get("SerialNumber") or "").strip()
+    if old_sn and new_sn:
+        # 有序列号就以序列号为准（贝尔/烽火/SG350H 都有）
+        if old_sn != new_sn:
+            return False, f"序列号不同（清单 {old_sn} / 当前 {new_sn}）"
+        new_sn = old_sn
+    else:
+        # 没有序列号（HX5 被重置后 paramtag 为空）：用设备指纹。
+        # 绝不拿 MAC 当身份 —— 那台机器的 br0 MAC 每次启动都变。
+        old_fp = (old_dev.get("DeviceFingerprint") or "").strip()
+        new_fp = (info.get("DeviceFingerprint") or device_fingerprint(info)).strip()
+        if not old_fp or not new_fp:
+            return False, (f"序列号缺失且没有设备指纹"
+                           f"（清单 {old_fp!r} / 当前 {new_fp!r}），无法确认是同一台设备")
+        if old_fp != new_fp:
+            return False, f"设备指纹不同（清单 {old_fp} / 当前 {new_fp}）"
+        new_sn = f"指纹 {new_fp}"
 
     files = manifest.get("files") or {}
     if not files:

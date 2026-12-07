@@ -41,6 +41,9 @@ class Model:
         self.key = key
         self.name = name            # 界面上显示的完整名
         self.short = short          # 日志里用的简称
+        # 设备自报的产品名（写进 device.json 的 ModelName，比界面全名短）。
+        # 设备网页标题不可用时（HX5 被重置后标题只剩 "133"）用它兜底。
+        self.product = kw.get("product", "")
         # 网络
         self.router_ip = kw.get("router_ip", "192.168.1.1")
         self.web_port = kw.get("web_port", 80)
@@ -230,12 +233,17 @@ MODELS = {
         HX5,
         name="CMDC HX5-9saLite（移动智能网关）",
         short="CMDC",
+        product="HX5-9saLite",
         router_ip="192.168.1.1",
         web_port=80,
         super_user="CMCCAdmin",
         super_password="aDm8H%MdA",
-        # telnet 账号与提权密码都是 CMCCAdmin / aDm8H%MdA（实测：登录后是
-        # 受限用户 uid=108，su root 用同一个密码就拿到 uid=0）。
+        # 这台机器**只有一套凭据**：网页超级账号/密码。
+        #   · telnet 登录账号 = CMCCAdmin（= 网页超级账号），密码相同；
+        #   · 登录后是受限用户 uid=108，`su root` 的密码也是同一个。
+        # 下面四个字段只是兜底默认值：界面上只填网页超级账号/密码，
+        # config.apply_hx5_to_flash() 会用 super_* 覆盖它们，不走别的机型的
+        # 候选列表（贝尔的 user/useradmin、烽火的 MAC 推导都不适用）。
         telnet_user="CMCCAdmin",
         telnet_password="aDm8H%MdA",
         su_user="root",
@@ -263,9 +271,9 @@ MODELS = {
         # 设备会把命令回显回来，`echo CURLEXIT=$?` 这种命令里的 `$` 会让
         # 单字符候选提前命中（实测让「有没有 curl」判错）。整段匹配不会。
         shell_prompts=("~ $",),
-        note="支持「一键开启 Telnet」（telnet.gch 后门）与「备份全部 15 个"
-             "分区」（dd|curl 流式回传）。分区表与 SG350H 逐字节一致，"
-             "但固件不通用；刷机功能尚未实现。",
+        note="支持「一键开启 Telnet」（telnet.gch 后门）、「备份全部 15 个"
+             "分区」（dd|curl 流式回传）与「刷过渡系统到 mtd3」。分区表与 "
+             "SG350H 逐字节一致，但固件不通用；正式 sysupgrade 由用户自己做。",
         tab_title="  CMDC HX5-9saLite（移动版）  ",
     ),
 }

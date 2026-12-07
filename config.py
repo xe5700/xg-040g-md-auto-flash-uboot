@@ -150,8 +150,6 @@ DEFAULTS = {
         # 网页超级账号：后门 URL 的 usr/psw 就是它
         "super_username": "CMCCAdmin",
         "super_password": "aDm8H%MdA",
-        # telnet 登录密码（账号固定 CMCCAdmin，su 到 root 用同一个密码）
-        "telnet_password": "aDm8H%MdA",
         # 过渡系统固件（ZWRT 的 initramfs.itb，本工具靠它把设备带进内存系统）。
         # 原文件名 immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb
         # 太长，让用户复制过来改个短名；只写文件名时按
@@ -407,7 +405,6 @@ def hx5_defaults(model=None):
         "router_ip": m.router_ip,
         "super_username": m.super_user,
         "super_password": m.super_password,
-        "telnet_password": m.telnet_password,
         "transition_file": "hx5过渡固件.itb.bin",
     }
 
@@ -421,17 +418,34 @@ def apply_hx5_to_flash(cfg, flash):
     import device as device_mod
     import models as models_mod
     m = models_mod.get("hx5")
-    # telnet_username 必须显式写上机型账号：config.ini 的 [telnet] username
-    # 是贝尔那套留下的（user / useradmin），不覆盖会被当成「用户明确指定」
-    # 排到候选第一位，登录时先拿错账号试 —— 真机上实测白烧一次认证机会
-    # （HX5 连错三次锁一段时间）。机型固定账号就该是唯一候选。
+    # 这台机器只有一套凭据：**网页超级账号 / 密码**。
+    #   · telnet 登录账号 = 网页超级账号，密码相同；
+    #   · 登录后是受限用户（uid=108），`su root` 的密码还是它。
+    # 所以一律从 super_* 派生，不读独立的 telnet_password —— 之前那行是照抄
+    # 贝尔/烽火的「另一套 telnet 凭据」，真机上会让人以为还要再填一次。
+    super_user = (cfg.get("hx5", "super_username", fallback="").strip()
+                  or m.super_user)
+    super_pass = (cfg.get("hx5", "super_password", fallback="").strip()
+                  or m.super_password)
+    # telnet 账号必须显式给：config.ini 的 [telnet] username 是贝尔留下的
+    # （user / useradmin），不覆盖会被当成「用户明确指定」排到候选第一位，
+    # 真机实测白烧一次认证机会（HX5 连错三次锁一段时间）。
     device_mod.configure_device("hx5", overrides={
-        "telnet_username": m.telnet_user,
+        "telnet_username": super_user,
+        "telnet_password": super_pass,
+        "su_user": "root",
+        "su_password": super_pass,
         "router_ip": cfg.get("hx5", "router_ip", fallback="").strip(),
-        "super_username": cfg.get("hx5", "super_username", fallback="").strip(),
-        "super_password": cfg.get("hx5", "super_password", fallback="").strip(),
-        "telnet_password": cfg.get("hx5", "telnet_password", fallback="").strip(),
+        "super_username": super_user,
+        "super_password": super_pass,
     })
+    # 上个机型（贝尔）在运行期找回的明文密码不能带过来 —— configure_device
+    # 只覆盖非空值，清不掉。留着它，真机上密码一旦不匹配就多烧一次认证。
+    try:
+        device_mod.TELNET.manual_password = ""
+        device_mod.TELNET.manual_su_password = ""
+    except Exception:
+        pass
     # 这台机器既没有 FTP 也不需要（su root 只要密码）。
     flash.AUTO_ENABLE_TELNET = True
     flash.AUTO_ENABLE_FTP = False

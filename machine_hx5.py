@@ -83,6 +83,18 @@ def _page_title(body):
     return re.sub(r"\s+", " ", m.group(1)).strip() if m else ""
 
 
+def _looks_like_model(title: str) -> bool:
+    """网页标题是不是「像个机型名」。
+
+    **真机踩到过**：设备被重置后网页只剩一个登录壳，标题是 `133`，
+    直接拿来当机型名会把「设备: 133（?）」写进备份清单和日志，
+    下次「同序列号才跳过备份」的判定也跟着失效。规则很简单：
+    至少 3 个字符、必须含字母（机型名都带字母：HX5-9saLite / SG350H）。
+    """
+    t = (title or "").strip()
+    return len(t) >= 3 and re.search(r"[A-Za-z]", t) is not None
+
+
 def _paramtag_fields(text):
     """把 `strings /tagparam/paramtag` 的输出归类成 (厂商, 序列号, 硬件版本)。
 
@@ -210,6 +222,11 @@ class Hx5Machine(Machine):
     # ------------------------------------------------------------------
     # 设备身份：这台机器既没有 cfgcli 也没有 fh_tool
     # ------------------------------------------------------------------
+    def _product_name(self):
+        """机型档案里的产品名（`models.py` 的 `product=`，缺省退回界面全名）。"""
+        m = getattr(getattr(self.f, "PROFILE", None), "model", None)
+        return (getattr(m, "product", "") or getattr(m, "name", "") or "").strip()
+
     def _collect_hx5_info(self, tn, info):
         """补齐 HX5-9saLite 的设备身份（型号 / SN / 版本 / MAC）。
 
@@ -239,12 +256,21 @@ class Hx5Machine(Machine):
                    f"{self.f.NET.router_ip}/")
             body, status, err = _http_get(url, timeout=8)
             title = _page_title(body) if err is None else ""
-            if title:
+            if title and _looks_like_model(title):
                 _put("ModelName", title)
                 print(f"[*] 已从网页标题读取机型：{title}"
                       f"（HTTP {status}）")
+            elif title:
+                _put("ModelDetected", title)
+                print(f"[*] 网页标题 {title!r} 不像机型名（页面没渲染完整？），"
+                      f"型号改用机型档案里的名字")
         except Exception as e:  # noqa: BLE001
             print(f"[*] 读取网页标题失败（{e}），型号可能为空。")
+
+        # 1b) 兜底：设备自报不可用时，用机型档案里的产品名。
+        #     用户明确要求「device.json 要能看出是什么机型」——
+        #     空白或 "133" 都不算记录，产品名是随程序走的稳定值。
+        _put("ModelName", self._product_name())
 
         # 2) SN / 厂商 / 硬件版本：/tagparam/paramtag
         try:
@@ -279,7 +305,18 @@ class Hx5Machine(Machine):
                 for ln in (out or "").splitlines():
                     ln = ln.strip()
                     if re.fullmatch(r"([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", ln):
-                        _put("MacAddress", ln.upper())
+                        mac = ln.upper()
+                        _put("MacAddress", mac)
+                        # 第二字节最低位 = 1 表示本地管理地址：这台机器被重置后
+                        # paramtag 空了，br0 的 MAC 每次启动都会变（实测每次不同），
+                        # 所以**不能**拿它当设备身份（否则每次都判成新设备、重传 500 MiB）。
+                        try:
+                            if int(mac.split(":")[0], 16) & 0x02:
+                                _put("MacAddressNote",
+                                     "本地管理地址（非烧录 MAC），每次启动可能变化，"
+                                     "不作为设备身份")
+                        except ValueError:
+                            pass
                         break
             except Exception:
                 pass
@@ -532,6 +569,54 @@ class Hx5Machine(Machine):
         print(f"[✓] 启动槽已改成 {target}，重启后生效。")
         return True
 
+    def _hx5_erase_head_block(self, tn, head_bytes: int = 0x20000) -> bool:
+        """只擦 mtd7 的第一个擦除块（128 KiB），不碰 ZXICVID 那一段。
+
+        **真机实测：这台机器的 busybox 里没有 `flash_erase`**
+        （`sh: flash_erase: not found`，RC=127），但 `/bin/mtd_debug` 在。
+        所以按顺序试两个工具，谁先成功用谁：
+
+          flash_erase <dev> 0 1                 mtd-utils 的常见写法
+          mtd_debug erase <dev> 0 <len>         HX5 实测可用
+
+        擦完**读回来确认是 0xFF** —— NAND 上「返回 0 但没真擦」也见过，
+        返回码不能当证据（和端口泄漏那次立的规矩一样：状态要用读回证明）。
+        """
+        dev = f"/dev/mtd{self.f.HX5_MTD7_MTD}"
+        done = None
+        for cmd in (f"flash_erase {dev} 0 1",
+                    f"mtd_debug erase {dev} 0 {head_bytes}"):
+            tool = cmd.split()[0]
+            out = self.f.run_cmd(tn, f"{cmd}; echo ERASE_RC=$?", timeout=180)
+            m = re.search(r"ERASE_RC=(\d+)", out)
+            rc = int(m.group(1)) if m else -1
+            if rc == 0:
+                done = tool
+                break
+            if rc != 127 and "not found" not in out:
+                print(f"[!] 擦除失败（{tool}，RC={rc}）：{out.strip()[-200:]}")
+                print("[!] mtd7 未改动，已中止。")
+                return False
+            print(f"[!] 设备上没有 {tool}，换下一个工具 ...")
+        if done is None:
+            print("[!] flash_erase 与 mtd_debug 都不可用 —— 无法只擦一个块。")
+            print("[!] mtd7 未改动，已中止；可用 TTL/TFTP 路线，"
+                  "或先在设备上补齐 mtd-utils。")
+            return False
+        print(f"[✓] 已擦除第 0 块（{done}）")
+
+        # 读回确认：前 512 字节必须全是 0xFF
+        want = hashlib.sha256(b"\xff" * 512).hexdigest()
+        out = self.f.run_cmd(
+            tn, f"dd if={dev} bs=512 count=1 2>/dev/null | sha256sum", timeout=60)
+        m = re.search(r"\b([0-9a-f]{64})\b", out)
+        if not m or m.group(1) != want:
+            print(f"[!] 擦除后读回不是全 0xFF（{m.group(1) if m else '无输出'}）")
+            print("[!] 已中止，未写入。请检查 NAND 状态或改用 TTL。")
+            return False
+        print("[✓] 擦除已由读回确认（前 512 字节全 FF）")
+        return True
+
     def _hx5_patch_slot(self, tn, local_ip, target=0):
         """把 mtd7 头里的 BootImageNum / LastBooting 就地改成 target（0 或 1）。
 
@@ -610,13 +695,7 @@ class Hx5Machine(Machine):
                 return False, False
 
             # 4) 只擦第 0 个擦除块，再按偏移写回
-            print(f"[*] flash_erase /dev/mtd{self.f.HX5_MTD7_MTD} 0 1 ...")
-            out = self.f.run_cmd(
-                tn, f"flash_erase /dev/mtd{self.f.HX5_MTD7_MTD} 0 1; echo ERASE_RC=$?",
-                timeout=180)
-            if "ERASE_RC=0" not in out:
-                print(f"[!] 擦除第 0 块失败：{out.strip()[-200:]}")
-                print("[!] 若提示找不到 flash_erase，请改用 TTL 恢复。")
+            if not self._hx5_erase_head_block(tn, head_bytes):
                 return False, False
             print(f"[*] nandwrite -s 0 -p /dev/mtd{self.f.HX5_MTD7_MTD} ...")
             out = self.f.run_cmd(
@@ -652,11 +731,8 @@ class Hx5Machine(Machine):
             print("[!] 没有原头部哈希，无法自动回滚。请接 TTL 处理。")
             return False
         print("[*] 回滚 mtd7 头部 ...")
-        out = self.f.run_cmd(
-            tn, f"flash_erase /dev/mtd{self.f.HX5_MTD7_MTD} 0 1; echo ERASE_RC=$?",
-            timeout=180)
-        if "ERASE_RC=0" not in out:
-            print(f"[!] 回滚擦除失败：{out.strip()[-200:]}")
+        if not self._hx5_erase_head_block(tn, self.f.HX5_MTD7_HEAD_BYTES):
+            print("[!] 回滚擦除失败，原头部还在 /tmp，可手工写回或接 TTL。")
             return False
         out = self.f.run_cmd(
             tn, f"nandwrite -s 0 -p /dev/mtd{self.f.HX5_MTD7_MTD} {dev_head}; "
@@ -677,28 +753,80 @@ class Hx5Machine(Machine):
         return True
 
     def _hx5_check_payload(self, path):
-        """检查过渡固件像不像 ZWRT 给 HX5 出的 initramfs.itb。
+        """检查过渡固件是不是「zxboot 认得的中兴包」。
 
-        返回 (ok, 说明)。判据故意宽松一点：设备要的是 FIT（d00dfeed），
-        而 ZTE 那套镜像通常还在最前面套一层 16 字节的 `99..44..55..aa`
-        头（SG350H 那份就是这样）。所以只要有 FIT 魔数就放行，
-        头部长什么样只用来提示。
+        2026-12-07 真机实验确认的格式（两次独立样本互证）：
+          0x00  16 字节魔数 99..44..55..aa
+          0x24  镜像名（ASCII，如 "ImmortalWrt "）
+          0x50  1
+          0x54  总长 = 480 + 载荷长
+          0x58  载荷长
+          0x5c  480（头长）
+          0x60  crc32(载荷)
+          0x68  总长（与 0x54 重复）
+          0x70..0x88  分区地址常量（0x200000/0x2000000/0x2200000/…）
+          0x110 crc32(头[0x14:0x110])   ← 头自身的校验，改任何字段都要重算
+          其余为厂商字符串 / 0xFF 填充
+
+        直接把裸 FIT（d00dfeed 在第 0 字节）写进 mtd3 是**起不来**的：
+        zxboot 会当它没有合法头、跳过 A 槽回退 B 槽（真机遇到过两次）。
+        所以这里必须要求「480 字节头 + FIT」，并且把两个 CRC 都算一遍。
         """
+        import struct
+        import zlib
+
         size = os.path.getsize(path)
         with open(path, "rb") as fp:
-            head = fp.read(16)
-            body = fp.read(0x100000 - 16)
-        blob = head + body
-        has_fit = self.f.HX5_FIT_MAGIC in blob
-        has_prefix = head == self.f.HX5_TRANSITION_MAGIC
-        if not has_fit:
-            return False, ("文件前 1 MiB 里找不到 FIT 魔数 d0 0d fe ed，"
-                           "这不像 ZWRT 的 initramfs.itb，拒绝写入。")
-        if has_prefix:
-            note = "带原厂 16 字节头"
-        else:
-            note = "没有原厂 16 字节头（只剩 FIT），bootm 可能要靠默认配置"
-        return True, f"{size} 字节 / {size / 1048576:.2f} MiB，{note}"
+            head = fp.read(480)
+            body = fp.read(0x100000 - 480)
+        if head[:16] != self.f.HX5_TRANSITION_MAGIC:
+            if self.f.HX5_FIT_MAGIC in head + body:
+                return False, (
+                    "缺少中兴 480 字节头（FIT 直接在第 0 字节）：这种裸 FIT 写进 "
+                    "mtd3 后 zxboot 会拒绝加载、直接回退 B 槽原厂系统。\n"
+                    "    请用 python3 hx5_pack_initramfs.py --fit 你的裸FIT.bin "
+                    "打包成带头镜像（头模板取自备份里的 mtd3），再指定那个文件。")
+            return False, ("既没有中兴 480 字节头、前 1 MiB 里也找不到 FIT 魔数 "
+                           "d0 0d fe ed，这不像 initramfs.itb，拒绝写入。")
+        total, payload, hdrsz = struct.unpack_from("<3I", head, 0x54)
+        crc_payload = struct.unpack_from("<I", head, 0x60)[0]
+        dup_total = struct.unpack_from("<I", head, 0x68)[0]
+        crc_head = struct.unpack_from("<I", head, 0x110)[0]
+        if hdrsz != 480:
+            return False, f"头长字段是 {hdrsz}，不是 480，不是这种格式。"
+        if payload <= 0:
+            return False, "头里写的载荷长是 0，文件不对。"
+        if 480 + payload > size:
+            return False, (f"头里写的载荷长 {payload} 超过文件实际大小 {size}，"
+                           "文件被截断了。")
+        # 载荷 CRC：按头里的长度算（厂商样本里允许尾部有几百字节slack，
+        # 实测 zxboot 只看这 payload 字节，多出来的尾巴会被忽略）
+        crc = 0
+        with open(path, "rb") as fp:
+            fp.seek(480)
+            left = payload
+            while left > 0:
+                chunk = fp.read(min(1 << 20, left))
+                if not chunk:
+                    break
+                left -= len(chunk)
+                crc = zlib.crc32(chunk, crc)
+        crc &= 0xffffffff
+        if crc != crc_payload:
+            return False, (f"载荷 CRC 不符（头里 {crc_payload:#010x} / 实算 "
+                           f"{crc:#010x}）：文件在打包后被改过。")
+        want_head = zlib.crc32(head[0x14:0x110]) & 0xffffffff
+        if want_head != crc_head:
+            return False, (f"头 CRC 不符（头里 {crc_head:#010x} / 实算 "
+                           f"{want_head:#010x}）：改过头字段但没重算校验。")
+        # 头的魔数对了还要确认后面的确是 FIT
+        if body[:4] != self.f.HX5_FIT_MAGIC:
+            return False, ("480 字节头后面不是 FIT（找不到 d0 0d fe ed），"
+                           "这不像 initramfs.itb。")
+        extra = size - (480 + payload)
+        tail = f"，尾部 {extra} 字节不在头的范围内（zxboot 会忽略）" if extra else ""
+        return True, (f"{size} 字节 / {size / 1048576:.2f} MiB，"
+                      f"中兴 480 字节头 + FIT，两个 CRC 都对得上{tail}")
 
     def hx5_flash_transition(self, tn, local_ip):
         """把过渡系统（initramfs）写进 A 槽 mtd3。
@@ -813,6 +941,41 @@ class Hx5Machine(Machine):
         self.f.run_cmd(tn, f"rm -f {self.f.HX5_TRANSITION_REMOTE}", timeout=30)
         return True
 
+    def _hx5_trigger_reboot(self, tn):
+        """让设备真的重启，并确认连接确实断了。
+
+        真机上踩到的坑：先 `run_cmd(tn, "sync")`、再单独 `tn.write(b"reboot\\n")`
+        时，这条 reboot **会被吞掉**（设备根本没重启，流程却以为发了，
+        于是用户以为「刷完没反应」）。改成一条命令里带 sync + reboot，
+        然后一直读到连接断开为止；读不到断开就明确警告，让人手动重启。
+        """
+        try:
+            tn.write(b"sync; reboot\n")
+            flush = getattr(tn, "flush", None)
+            if callable(flush):
+                flush()
+        except Exception as e:  # noqa: BLE001
+            print(f"[!] 发送 reboot 失败（{e!r}），请手动重启设备。")
+            return False
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            try:
+                chunk = tn.read_some() if hasattr(tn, "read_some") else b""
+            except Exception:  # noqa: BLE001
+                chunk = b""
+            if not chunk:
+                # telnet 会话随重启断开时 read 会拿不到数据/抛异常
+                time.sleep(0.5)
+                try:
+                    tn.write(b"")
+                except Exception:  # noqa: BLE001
+                    print("[✓] 设备已断开（正在重启）")
+                    return True
+                continue
+        print("[!] 30 秒内没看到设备断开：自动重启可能没生效。")
+        print("    请手动断电重插（或按复位键），再等 1~2 分钟访问 http://192.168.1.1/")
+        return False
+
     def hx5_flash_flow(self, tn, local_ip):
         """HX5 刷机总流程：确认启动槽 → 写过渡系统到 mtd3 → 重启。
 
@@ -839,12 +1002,7 @@ class Hx5Machine(Machine):
 
         print("\n[*] 重启设备进入过渡系统 ...")
         print("    （双启动分区 + 原装 U-Boot 未动，重启是安全的；不需要拔电）")
-        try:
-            self.f.run_cmd(tn, "sync", timeout=120)
-            tn.write(b"reboot\n")
-            time.sleep(1)
-        except Exception as e:  # noqa: BLE001
-            print(f"[!] 发送 reboot 失败（{e!r}），请手动重启设备。")
+        self._hx5_trigger_reboot(tn)
 
         print("\n下一步（本工具不代做）：")
         print("  1. 设备重启后过渡系统跑在内存里，等 1~2 分钟，")
