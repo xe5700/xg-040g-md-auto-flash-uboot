@@ -657,6 +657,7 @@ def parse_args(argv):
             "sg_wan": False,     # SG350H：是否同时允许 WAN 侧 telnet（默认否）
             "sg_dry_run": False,  # SG350H：只读模式，不提交修改
             "hx5_dry_run": False,  # HX5-9saLite：只读模式（只查、不开）
+            "hx5_slot": None,      # HX5-9saLite：--mode slot 要切到哪个槽（0/1）
             "_rest": []}          # 未识别的参数原样转给 ttl_rescue.py
     i = 0
     while i < len(argv):
@@ -695,6 +696,20 @@ def parse_args(argv):
             args["sg_dry_run"] = True; i += 1
         elif a == "--hx5-dry-run":
             args["hx5_dry_run"] = True; i += 1
+        elif a == "--hx5-slot" and i + 1 < len(argv):
+            try:
+                args["hx5_slot"] = int(argv[i + 1].strip(), 0)
+            except ValueError:
+                print("[!] --hx5-slot 只接受 0 或 1（0=A 槽 mtd3，1=B 槽 mtd6）")
+                sys.exit(2)
+            i += 2
+        elif a.startswith("--hx5-slot="):
+            try:
+                args["hx5_slot"] = int(a.split("=", 1)[1].strip(), 0)
+            except ValueError:
+                print("[!] --hx5-slot 只接受 0 或 1（0=A 槽 mtd3，1=B 槽 mtd6）")
+                sys.exit(2)
+            i += 1
         elif a == "--no-browser":
             args["no_browser"] = True; i += 1
         elif a == "--serial-port" and i + 1 < len(argv):
@@ -722,6 +737,7 @@ def parse_args(argv):
                   "[--no-enable-telnet] [--no-enable-ftp] [--force-backup] "
                   "[--reboot] [--model bel|hg5585f|sg350h|hx5] "
                   "[--sg-wan] [--sg-dry-run] [--hx5-dry-run] "
+                  "[--hx5-slot 0|1] "
                   "[--stock2ubi-file 路径] "
                   "[--preloader preloader.bin] [--preloader-fix] "
                   "[--stock2ubi-ignore-kernel] [--no-browser] "
@@ -735,9 +751,9 @@ def parse_args(argv):
             print(f"[!] 未知参数: {a}（用 --help 查看用法）")
             sys.exit(1)
     if args["mode"] not in ("telnet", "ftp", "backup", "flash", "stock2ubi",
-                            "report", "ttl", "rescue", "xmodem"):
+                            "slot", "report", "ttl", "rescue", "xmodem"):
         print(f"[!] 非法模式: {args['mode']}"
-              "（可选 telnet / ftp / backup / flash / stock2ubi / report / ttl）")
+              "（可选 telnet / ftp / backup / flash / stock2ubi / slot / report / ttl）")
         sys.exit(1)
     return args
 
@@ -3033,6 +3049,10 @@ def hx5_flash_flow(*a, **kw):
     return get_machine("hx5").hx5_flash_flow(*a, **kw)
 
 
+def hx5_set_boot_slot(*a, **kw):
+    return get_machine("hx5").hx5_set_boot_slot(*a, **kw)
+
+
 def _unique_backup_dir():
     """生成不冲突的备份目录名（同一秒内多次运行 / GUI 里连续点两次时用得上）。"""
     base = f"backup_{time.strftime('%Y%m%d_%H%M%S')}"
@@ -3079,6 +3099,7 @@ def run_flow(args, confirm_flash=None):
         "backup": "开启 Telnet + FTP + 备份全部分区（不刷机）",
         "flash":  "开启 Telnet + FTP + 备份 + 刷写 U-Boot（危险！）",
         "stock2ubi": "开启 Telnet + 运行 an758x-stock2ubi + 自动备份校验（网页里刷）",
+        "slot":   "改 mtd7 启动槽（0=A 槽 mtd3，1=B 槽 mtd6 原厂）",
         "report": "导出诊断包（密文/哈希 + 解密 so + 本地密钥表，发给作者分析）",
     }[mode]
     if PROFILE.family == "sg350h" and mode == "flash":
@@ -3087,6 +3108,14 @@ def run_flow(args, confirm_flash=None):
         mode_desc = "开启 Telnet + 备份全部分区（15 个，约 512 MiB，不刷机）"
     if PROFILE.family == "hx5" and mode == "flash":
         mode_desc = "开启 Telnet + 备份 + 刷过渡系统到 mtd3（危险！）"
+    if PROFILE.family == "hx5" and mode == "slot":
+        tgt = args.get("hx5_slot")
+        if tgt == 0:
+            mode_desc = "把启动槽改到 A 槽（mtd3，我们刷的过渡系统/新系统）"
+        elif tgt == 1:
+            mode_desc = "把启动槽改回 B 槽（mtd6，原厂系统）"
+        else:
+            mode_desc = "改启动槽（需要 --hx5-slot 0 或 1）"
     if PROFILE.family == "hx5" and mode == "stock2ubi":
         # HX5 没有 U-Boot 层的 stock2ubi 流程，别让横幅喊错。
         mode_desc = "（未适配）HX5 不走 stock2ubi，刷机请用 --mode flash"
@@ -3105,10 +3134,18 @@ def run_flow(args, confirm_flash=None):
               f"「备份全部分区」与「刷过渡系统」，--mode {mode} 尚未适配。")
         return
 
-    if PROFILE.family == "hx5" and mode not in ("telnet", "backup", "flash"):
-        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」、「备份全部分区」"
-              f"与「刷过渡系统」，--mode {mode} 尚未适配。")
+    if PROFILE.family == "hx5" and mode not in ("telnet", "backup", "flash", "slot"):
+        print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」、「备份全部分区」、"
+              f"「刷过渡系统」与「改启动槽」，--mode {mode} 尚未适配。")
         return
+    if mode == "slot" and PROFILE.family != "hx5":
+        print(f"[*] {PROFILE.name}：改启动槽目前只给 HX5-9saLite 做了"
+              f"（SG350H 走的是写回归零版 mtd7，不需要这个）。")
+        return
+    if mode == "slot" and args.get("hx5_slot") not in (0, 1):
+        print("[!] --mode slot 需要 --hx5-slot 0（A 槽 mtd3）或 1（B 槽 mtd6 原厂）。")
+        print("[*] 未连接设备、未做任何写入。")
+        sys.exit(2)
 
     # === 0-0. 刷机模式：先在本机确认固件文件在，再去连设备 ===
     #
@@ -3184,7 +3221,7 @@ def run_flow(args, confirm_flash=None):
     # 走 TTL 时设备可能压根没联网，所以也不探测本机 IP（除非确实要传文件）。
     use_serial = bool(args.get("serial_port"))
     local_ip = None
-    if mode in ("backup", "flash", "stock2ubi") and not use_serial:
+    if mode in ("backup", "flash", "stock2ubi", "slot") and not use_serial:
         local_ip = get_local_ip(NET.router_ip)
         # 如果你使用WSL2请使用本地IP地址，WSL内运行可能无法正确获得本地IP。
         # local_ip = STATIC_LOCAL_IP
@@ -3205,7 +3242,7 @@ def run_flow(args, confirm_flash=None):
             print("[!] TTL 直接就是 root shell，不需要开任何服务；"
                   "请改用 --mode backup 备份或 --mode flash 刷机。")
             sys.exit(1)
-        if mode in ("backup", "flash", "stock2ubi"):
+        if mode in ("backup", "flash", "stock2ubi", "slot"):
             # 串口回传分区仍需要一个主机 HTTP 服务，所以要本机 IP。
             local_ip = local_ip or get_local_ip(NET.router_ip)
             print(f"[*] 本机 IP: {local_ip}（设备通过它回传分区）")
@@ -3455,6 +3492,49 @@ def run_flow(args, confirm_flash=None):
             backup_dir_used = this_dir
     else:
         print(f"[*] 模式 {mode}：无需备份。")
+
+    # === 5b. 改启动槽（仅 HX5 的 slot 模式）===
+    #
+    # 只改 mtd7 第一个 128 KiB 擦除块里的 BootImageNum / LastBooting，
+    # 6 MiB 的其它内容（含 0x400000 的 ZXICVID）一个字节不动，也不碰别的分区。
+    # 用途：刷完过渡系统要回原厂（→1），或者过渡系统起不来、网络还在时救回去（→1）。
+    if mode == "slot":
+        target = args.get("hx5_slot")
+        print(f"\n⚠️  即将改 mtd7 启动槽：{target}（"
+              f"{'A 槽 mtd3' if target == 0 else 'B 槽 mtd6 原厂'}）")
+        print("    · 只写 /dev/mtd7 第 0 个擦除块（128 KiB）里的两个 ASCII 字段")
+        print("    · mtd1（boot）、mtd2（出厂参数）、mtd3/kernel0、mtd6/kernel1、"
+              "mtd14（光模块校准）都不会被写")
+        if not args.get("yes"):
+            if confirm_flash is not None:
+                if not confirm_flash():
+                    print("[*] 已取消，未做任何写入。")
+                    tn.close()
+                    return
+            else:
+                answer = input("确认继续请输入 YES（其他任何输入都退出）：").strip()
+                if answer != "YES":
+                    print("[*] 已取消，未做任何写入。")
+                    tn.close()
+                    return
+        ok = hx5_set_boot_slot(tn, local_ip, target)
+        if not ok:
+            print("\n[✗] 改启动槽失败，mtd7 已回滚为原样。")
+            tn.close()
+            sys.exit(1)
+        print("\n[*] 重启设备让新槽号生效 ...")
+        try:
+            drain(tn)
+            tn.write(b"sync\n")
+            tn.write(b"reboot\n")
+        except Exception:
+            pass
+        tn.close()
+        print("[✓] 已下发 reboot。重启后按新槽启动；想撤回就再跑一次 --hx5-slot "
+              "相反的槽号。")
+        if backup_dir_used:
+            print(f"\n   - 完整备份位于: {backup_dir_used}")
+        return
 
     # === 6. 刷写（仅 flash 模式） ===
     if mode == "flash":

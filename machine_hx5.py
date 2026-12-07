@@ -458,8 +458,52 @@ class Hx5Machine(Machine):
         print("    拿 SG350H 那份写进来会破坏未知字段。")
         return self._hx5_patch_slot(tn, local_ip)
 
-    def _hx5_patch_slot(self, tn, local_ip):
-        """把 mtd7 头里的 BootImageNum / LastBooting 就地改成 0。
+    def hx5_set_boot_slot(self, tn, local_ip, target):
+        """把启动槽改成 target：0 = A 槽（我们写进 mtd3 的系统），1 = B 槽（原厂）。
+
+        用途有两个方向：
+          · 刷完过渡系统后回原厂（1）—— 之前说「本工具不代做」，现在代做；
+          · 过渡系统起不来、但网络还在时切回 B 槽救回来（0 反向同理）。
+
+        只改 mtd7 第一个 128 KiB 擦除块里的两个 ASCII 字段，6 MiB 的其它内容
+        （含 0x400000 处的 ZXICVID）一个字节都不动，也不碰其它分区。
+        改完要重启（reboot）才生效 —— 调用方负责。
+        """
+        print("\n" + "-" * 56)
+        print(f"[*] 改启动槽（mtd7 头部的 BootImageNum → {target}）")
+        print("-" * 56)
+        if target not in (0, 1):
+            print(f"[!] 只支持 0（A 槽 mtd3）或 1（B 槽 mtd6），收到 {target}。")
+            return False
+
+        slot, head, flag = self.f._hx5_read_boot_slot(tn)
+        if head:
+            print(f"    现在: {head}")
+        if flag:
+            print(f"    /tagparam/flag_type: {flag}"
+                  f"（current 是状态计数，不是槽号）")
+
+        if slot is None:
+            print("[!] 读不出 BootImageNum，为安全起见不改。")
+            print("[!] 先手动确认：strings /dev/mtd7 | grep BootImageNum")
+            return False
+        if slot == target:
+            print(f"[✓] 现在就是槽 {target}，不需要改 mtd7。")
+            return True
+
+        who = "A 槽（mtd3，过渡系统/新系统）" if target == 0 else \
+            "B 槽（mtd6，原厂系统）"
+        print(f"[!] 要把启动槽从 {slot} 改成 {target}：{who}")
+        print("[*] 只碰 mtd7 第一个 128 KiB 擦除块的两个字段，其它分区不动。")
+        ok, _changed = self._hx5_patch_slot(tn, local_ip, target)
+        if not ok:
+            print("[✗] 改启动槽失败，mtd7 已是原样（回滚过）。")
+            return False
+        print(f"[✓] 启动槽已改成 {target}，重启后生效。")
+        return True
+
+    def _hx5_patch_slot(self, tn, local_ip, target=0):
+        """把 mtd7 头里的 BootImageNum / LastBooting 就地改成 target（0 或 1）。
 
         做法：读出第一个擦除块（128 KiB）→ 主机上改两个 ASCII 字段 →
         传回去 → flash_erase 只擦第 0 块 → nandwrite -s 0 写回 →
@@ -510,10 +554,11 @@ class Hx5Machine(Machine):
                     return False, False
 
                 raw = open(local_head, "rb").read()
+                want = b"0x%08x" % target
                 patched = re.sub(rb"BootImageNum=0x[0-9a-fA-F]+",
-                                 b"BootImageNum=0x00000000", raw, count=1)
+                                 b"BootImageNum=" + want, raw, count=1)
                 patched = re.sub(rb"LastBooting=0x[0-9a-fA-F]+",
-                                 b"LastBooting=0x00000000", patched, count=1)
+                                 b"LastBooting=" + want, patched, count=1)
                 if patched == raw:
                     print("[!] 没能在头部找到 BootImageNum 字段，不继续。")
                     return False, False
@@ -562,7 +607,8 @@ class Hx5Machine(Machine):
                 print(f"[!] 回读不符（{m.group(1) if m else '无输出'}），回滚 ...")
                 self._hx5_restore_slot(tn, dev_head, orig_sha)
                 return False, False
-            print("[✓] mtd7 头部已改好，启动槽指回 A 槽。")
+            who = "A 槽（mtd3）" if target == 0 else "B 槽（mtd6，原厂）"
+            print(f"[✓] mtd7 头部已改好，启动槽指向 {who}。")
             self.f.run_cmd(tn, "rm -f /tmp/hx5_mtd7_new.bin", timeout=30)
             return True, True
         finally:

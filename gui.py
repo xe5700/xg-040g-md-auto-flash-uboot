@@ -1087,7 +1087,7 @@ class App:
           · HX5-9saLite 只要对 /telnet.gch 发一个带 cmd=1 的 GET，连登录都不用。
         把两套提示塞进同一页，用户会分不清哪句话适用于自己的机器。
 
-        三件事：开 Telnet、备份、刷过渡系统到 A 槽 mtd3。
+        四件事：开 Telnet、备份、刷过渡系统到 A 槽 mtd3、改 mtd7 启动槽。
 
         刷机这条路和 SG350H 同源（原厂 zxboot 双槽 + initramfs 过渡系统），
         但**不用动 mtd7**：HX5 原厂 BootImageNum 本来就是 0（A 槽）。
@@ -1223,6 +1223,24 @@ class App:
                  "7. 过渡系统里 sysupgrade 刷正式固件 —— 这一步要你自己做"
         ).pack(anchor="w")
 
+        slot = ttk.LabelFrame(outer, text="改启动槽（mtd7 头部）", padding=8)
+        slot.pack(fill="x", pady=(10, 0))
+        ttk.Label(
+            slot, justify="left", wraplength=940,
+            text="原厂 zxboot 靠 mtd7 头部的 BootImageNum 决定从哪个槽启动：\n"
+                 "  0 = A 槽（/dev/mtd3，本工具写进去的过渡系统）\n"
+                 "  1 = B 槽（/dev/mtd6，原厂内核）\n"
+                 "只改第一个 128 KiB 擦除块里的这两个 ASCII 字段，"
+                 "6 MiB 的其余内容（含 0x400000 处的 ZXICVID）和其它分区一个字节都不动，"
+                 "改完自动重启。回退就是点另一个按钮。"
+        ).pack(anchor="w")
+        row = ttk.Frame(slot)
+        row.pack(fill="x", pady=(6, 0))
+        ttk.Button(row, text="④ 切到 A 槽（mtd3）",
+                   command=lambda: self.on_hx5_slot(0)).pack(side="left")
+        ttk.Button(row, text="⑤ 切回 B 槽（mtd6 原厂）",
+                   command=lambda: self.on_hx5_slot(1)).pack(side="left", padx=6)
+
         ttk.Label(
             outer, foreground="#a50e0e", justify="left", wraplength=940,
             text="⚠️ 过渡系统起不来也不会变砖：原厂 zxboot 会退回 B 槽 mtd6 的"
@@ -1230,8 +1248,8 @@ class App:
                  "⚠️ 别拿 SG350H 的过渡固件刷这台机器 —— 分区布局一样，固件不通用。"
         ).pack(anchor="w", pady=(8, 0))
 
-    def run_hx5_mode(self, mode):
-        """CMDC HX5-9saLite 的操作入口。"""
+    def run_hx5_mode(self, mode, slot=None):
+        """CMDC HX5-9saLite 的操作入口（mode=slot 时 slot 为目标槽号 0/1）。"""
         flash = self._prepare()
         if flash is None:
             return
@@ -1246,14 +1264,32 @@ class App:
                 "force_backup": False,
                 "sg_wan": False,
                 "sg_dry_run": False,
-                "hx5_dry_run": bool(self.hx5_dry_run.get())}
+                "hx5_dry_run": bool(self.hx5_dry_run.get()),
+                "hx5_slot": slot}
         args.update(serial)
         label = {"telnet": "一键开启 Telnet",
-                 "backup": "备份全部分区"}[mode]
+                 "backup": "备份全部分区",
+                 "slot": "改启动槽 → " + ("A 槽（mtd3）" if slot == 0
+                                          else "B 槽（mtd6 原厂）")}[mode]
         dry = "（只读模式）" if args["hx5_dry_run"] else ""
         self.log_line(f"\n{'=' * 56}\n[*] 开始：{label}{dry}"
                       f"（机型：{self.model.short}）\n{'=' * 56}\n")
         self._run_flash(flash, args)
+
+    def on_hx5_slot(self, target):
+        """改 mtd7 启动槽：0 = A 槽（mtd3），1 = B 槽（mtd6 原厂）。"""
+        who = ("A 槽（mtd3，本工具刷的过渡系统/新系统）" if target == 0
+               else "B 槽（mtd6，原厂系统）")
+        if not messagebox.askyesno(
+                "改启动槽（mtd7）",
+                f"要把启动槽改成 {who} 吗？\n\n"
+                "只改 mtd7 第一个 128 KiB 擦除块里的 BootImageNum / "
+                "LastBooting 两个字段；\n"
+                "mtd1（boot）、mtd2（出厂参数）、mtd3、mtd6、mtd14（光模块校准）"
+                "以及 mtd7 其余 6 MiB 内容都不会被写。\n\n"
+                "改完会自动重启才生效。回退：再点另一个按钮。"):
+            return
+        self.run_hx5_mode("slot", target)
 
     def on_toggle_hx5_flash(self):
         """HX5 刷机闸：勾选才解锁按钮。"""

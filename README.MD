@@ -859,7 +859,7 @@ python3 flash.py --model sg350h --mode flash     # 会先自动备份，再刷 m
 界面：第四个 tab，填好四项（光猫地址、网页超级账号/密码、telnet 密码），
 点「① 一键开启 Telnet」或「② 备份全部分区」。
 
-> 做三件事：**开 Telnet、备份全部分区、刷过渡系统到 mtd3**。分区布局与
+> 做四件事：**开 Telnet、备份全部分区、刷过渡系统到 mtd3、改 mtd7 启动槽**。分区布局与
 > SG350H 逐字节一致，但**固件不通用** —— 别拿 SG350H 的镜像往这台机器上刷。
 > 最后一步「在过渡系统里 sysupgrade 刷正式固件」本工具**不代劳**（要你自己
 > 下固件、自己敲一条命令，原因见下面那节）。
@@ -976,6 +976,38 @@ sysupgrade -n /tmp/immortalwrt-zte-zx279133-cmdc_hx5-9salite-squashfs-sysupgrade
 `flash_eraseall`，自检里也有断言盯着「不许出现 `flash_eraseall mtd7`」
 「不许拿 `sg350h-mtd7.bin` 往 HX5 上写」（HX5 的头部字段比 SG350H 少三个，
 硬写会破坏未知字段）。
+
+### 改启动槽（第四个按钮：④ / ⑤）
+
+原厂 zxboot 只看 mtd7 头部里的 `BootImageNum` 决定从哪个槽起：
+
+| 槽号 | 分区 | 里面是什么 |
+| --- | --- | --- |
+| `0` | `/dev/mtd3`（kernel0） | 本工具刷进去的过渡系统（initramfs，跑内存） |
+| `1` | `/dev/mtd6`（kernel1） | 原厂内核（sysupgrade 之后就是正式固件） |
+
+所以这两个按钮就是同一个动作的两个方向：
+
+- **④ 切到 A 槽（mtd3）**：从原厂回到过渡系统/新系统；
+- **⑤ 切回 B 槽（mtd6 原厂）**：玩完回原厂，或者过渡系统起不来、但机器还能上网页时救回来。
+
+只改第一个 **128 KiB** 擦除块里的两个 ASCII 字段
+（`BootImageNum=0x…` 和 `LastBooting=0x…`），做法是
+`dd` 读 128 KiB 头 → 主机上正则替换 → `curl` 传回 → `flash_erase /dev/mtd7 0 1`
+→ `nandwrite -s 0 -p` → 回读 SHA256 比对；失败自动把原头部写回去。
+6 MiB 里其余内容（含 0x400000 的 `ZXICVID`）和 mtd1/mtd2/mtd3/mtd6/mtd14
+一个字节都不写。改完会下发 `sync` + `reboot` 才生效。
+
+命令行等价物：
+
+```bash
+python3 flash.py --model hx5 --mode slot --hx5-slot 1   # 回原厂（B 槽）
+python3 flash.py --model hx5 --mode slot --hx5-slot 0   # 回过渡系统（A 槽）
+```
+
+> ⚠️ 这一招的前提是**机器还能联网**：`slot` 模式也是走 telnet + HTTP 传那
+> 128 KiB。如果 A 槽的内核直接 panic、网络起不来，改槽号这条路就走不通，
+> 只能上 TTL（见下一节），在 zxboot 里把 kernel0 擦掉让它退回 B 槽。
 
 ## TTL / XMODEM 救砖（第五个 tab）
 
