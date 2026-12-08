@@ -945,11 +945,17 @@ python3 flash.py --model hx5 --mode backup --sg-dry-run   # 开 Telnet 那步只
 2. **固件体检**：必须是「**480 字节中兴头 + FIT**」，而且头里的两个 CRC 都要
    对得上（载荷 CRC、头 CRC）；裸 FIT（`d0 0d fe ed` 在第 0 字节）会被直接拒绝
    —— 这种包写进 mtd3 是起不来的，详见下面「裸 FIT 不行」一节。
-3. **上传**：走临时 HTTP（设备侧 `curl`）传到 `/tmp/hx5_initramfs.bin`，
+3. **VID 核对**：读板子自己的 `ZXICVID`（在 mtd7 的 +0x400000，8 字节
+   ASCII 标记 + 4 字节小端 VID），再要求固件 FIT 里存在 `conf@<VID>` 这个
+   配置节点。没有就直接拒绝——**这一步能挡掉「刷完重启还是原厂」里最难查的
+   那一类**：包本身完好、CRC 全对、写也写对了，就是 U-Boot 报
+   `Could not find configuration node`，然后回退 B 槽。读不到 VID（比如 mtd7
+   的 profile 被清空）时只警告、不拦，免得把设备逼成不能刷的状态。
+4. **上传**：走临时 HTTP（设备侧 `curl`）传到 `/tmp/hx5_initramfs.bin`，
    比字节数、比设备端 SHA256。
-4. **擦写**：`flash_eraseall /dev/mtd3` → `nandwrite -p /dev/mtd3`。
-5. **回读校验**：把 mtd3 读回来算 SHA256，和固件比对。
-6. `sync` → `reboot`。
+5. **擦写**：`flash_eraseall /dev/mtd3` → `nandwrite -p /dev/mtd3`。
+6. **回读校验**：把 mtd3 读回来算 SHA256，和固件比对。
+7. `sync` → `reboot`（一条命令，并等连接断开确认真的重启了）。
 
 #### 编译这一版固件时的坑：FIT 里的配置节点名必须是本机 VID
 

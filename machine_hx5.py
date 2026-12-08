@@ -752,6 +752,65 @@ class Hx5Machine(Machine):
         print("[✓] 已回滚：mtd7 头部恢复原状。")
         return True
 
+    def _hx5_parse_vid_hexdump(self, out, dev, off):
+        """从 hexdump -C 的输出里取前 16 字节，校验 ZXICVID 标记并读 VID。"""
+        for line in out.splitlines():
+            if "|" not in line:
+                continue
+            toks = re.findall(r"\b[0-9a-fA-F]{2}\b", line.split("|")[0])
+            if len(toks) < 16:
+                continue
+            data = bytes(int(t, 16) for t in toks[:16])
+            if data[:8] != self.f.HX5_VID_MAGIC:
+                return None, (f"{dev} +0x{off:x} 不是 ZXICVID 标记"
+                              f"（读到 {data[:8].hex()}），没法判断 VID")
+            vid = int.from_bytes(data[8:12], "little")
+            if vid in (0, 0xFFFFFFFF):
+                return None, f"{dev} +0x{off:x} 的 VID 是占位值 0x{vid:08x}"
+            return vid, f"{dev} +0x{off:x} = ZXICVID，VID 0x{vid:08x}"
+        return None, (f"读不到 {dev} +0x{off:x} 的内容"
+                      "（hexdump 没输出？分区读失败）")
+
+    def _hx5_read_zxic_vid(self, tn):
+        """读板子的 ZXIC SOFT VID（mtd7 +0x400000 的 4 字节小端）。
+
+        U-Boot 启动时会把 VID 打在串口日志上，再拿它去 FIT 里找
+        `conf@<VID>` 配置节点；找不到就
+        `Could not find configuration node` / `ERROR: can't get kernel image!`，
+        然后回退 B 槽原厂系统 —— 也就是「刷完重启还是原厂」。
+        返回 (vid | None, 说明)。
+
+        两种读法都试：原厂 busybox 的 hexdump 不一定带 `-s`，所以优先用
+        `dd ... skip=` 管道（dd 走 lseek，不会真读 4 MiB）。
+        """
+        dev = f"/dev/mtd{self.f.HX5_VID_MTD}"
+        off = self.f.HX5_VID_OFFSET
+        cmds = (
+            f"dd if={dev} bs=1 skip={off} count=16 2>/dev/null | hexdump -C",
+            f"hexdump -C -s {off} -n 16 {dev} 2>/dev/null",
+        )
+        last = f"读 {dev} +0x{off:x} 失败（命令都没输出）"
+        for cmd in cmds:
+            try:
+                out = self.f.run_cmd(tn, cmd, timeout=60)
+            except Exception as e:  # noqa: BLE001
+                last = f"读 {dev} +0x{off:x} 失败（{e!r}）"
+                continue
+            vid, note = self._hx5_parse_vid_hexdump(out, dev, off)
+            if vid is not None:
+                return vid, note
+            last = note
+            if "不是 ZXICVID 标记" in note:
+                # 命令生效、位置也对，只是这块板子这个位置不是 VID → 别换命令再试了
+                return None, note
+        return None, last
+
+    def _hx5_fit_conf_names(self, payload):
+        """FIT 里有哪些 conf@XXXXXXXX 配置节点（载荷前 16 MiB 扫一遍）。"""
+        return sorted({m.decode("ascii")
+                       for m in re.findall(rb"conf@[0-9a-fA-F]{8}",
+                                           payload[:16 << 20])})
+
     def _hx5_check_payload(self, path):
         """检查过渡固件是不是「zxboot 认得的中兴包」。
 
@@ -825,8 +884,12 @@ class Hx5Machine(Machine):
                            "这不像 initramfs.itb。")
         extra = size - (480 + payload)
         tail = f"，尾部 {extra} 字节不在头的范围内（zxboot 会忽略）" if extra else ""
+        with open(path, "rb") as fp:
+            fp.seek(480)
+            confs = self._hx5_fit_conf_names(fp.read())
+        conf_txt = ("；FIT 配置节点: " + ", ".join(confs)) if confs else "；FIT 里没找到 conf@ 节点"
         return True, (f"{size} 字节 / {size / 1048576:.2f} MiB，"
-                      f"中兴 480 字节头 + FIT，两个 CRC 都对得上{tail}")
+                      f"中兴 480 字节头 + FIT，两个 CRC 都对得上{tail}{conf_txt}")
 
     def hx5_flash_transition(self, tn, local_ip):
         """把过渡系统（initramfs）写进 A 槽 mtd3。
@@ -860,6 +923,27 @@ class Hx5Machine(Machine):
             return False
 
         print(f"    文件: {os.path.basename(path)}（{note}）")
+        vid, vid_note = self._hx5_read_zxic_vid(tn)
+        if vid is None:
+            print(f"[!] {vid_note}")
+            print("    没法核对 FIT 里的配置节点，只能照刷；如果启动日志报")
+            print("    「Could not find configuration node」，那就是这里没对上。")
+        else:
+            with open(path, "rb") as fp:
+                fp.seek(480)
+                confs = self._hx5_fit_conf_names(fp.read())
+            want = f"conf@{vid:08x}"
+            print(f"    本机: {vid_note}")
+            if want not in confs:
+                print(f"[✗] 固件里没有本机 VID 对应的配置节点 {want}")
+                print(f"    固件里只有: {', '.join(confs) if confs else '（一个 conf@ 都没找到）'}")
+                print("    → 这样刷进去 zxboot 会报 Could not find configuration node，")
+                print("      重启仍然回原厂系统。**未擦除、未写入任何分区。**")
+                print("    修法见 README「编译这一版固件时的坑」：重编时把")
+                print(f"    DEVICE_DTS_CONFIG 改成 0x{vid:08x}（conf@{vid:08x}），")
+                print("    或者把 FIT 里的 conf@ 名字换成它，再用 hx5_pack_initramfs.py 套头。")
+                return False
+            print(f"[✓] 固件里有本机配置节点 {want}（FIT 共 {len(confs)} 个 conf@ 变体）")
         print(f"    目标: /dev/mtd{self.f.HX5_TRANSITION_MTD}（A 槽，{part_size} 字节）")
         print(f"    B 槽 /dev/mtd{self.f.HX5_TRANSITION_MTD + 3}（原厂内核）不会被改动。")
 

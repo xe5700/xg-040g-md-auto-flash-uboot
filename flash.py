@@ -359,8 +359,15 @@ HX5_TRANSITION_MAGIC = b"\x99\x99\x99\x99DDDDUUUU\xaa\xaa\xaa\xaa"
 HX5_FIT_MAGIC = b"\xd0\x0d\xfe\xed"             # FIT/DTB 头，必须有
 HX5_MTD7_MTD = 7
 HX5_MTD7_SIZE = 0x600000                           # 6 MiB
-HX5_MTD7_HEAD_BYTES = 0x20000                      # 只动第一个擦除块；
-                                                   # ZXICVID 在 0x400000，远得很
+HX5_MTD7_HEAD_BYTES = 0x20000                      # 只动第一个擦除块
+# mtd7（others）里 +0x400000 处是板子的硬件身份：
+#   8 字节 ASCII "ZXICVID\0" + 4 字节小端 VID（本机实测 0x00180191）。
+# U-Boot 启动时会把自己的 VID 打在串口日志上（[INFO] ZXIC SOFT VID: 0x...），
+# 然后去 FIT 里找 "conf@<VID>" 这个配置节点。固件里没有对应节点 = 刷进去也
+# 起不来（真机踩过：Could not find configuration node）。所以刷前必须核对。
+HX5_VID_MTD = 7
+HX5_VID_OFFSET = 0x400000
+HX5_VID_MAGIC = b"ZXICVID\x00"
 
 # --- NAND 闪存 / ECC 兼容性检查（见 nandcheck.py 顶部的长注释）---
 # 背景：HG5585F / HG5382A 用并行 NAND，同型号不同批次焊不同颗粒。
