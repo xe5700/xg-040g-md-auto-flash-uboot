@@ -102,6 +102,7 @@ ZWRT-Beta-*-star_sg350h-squashfs-sysupgrade.bin
 ZWRT-Beta-*-cmdc_hx5-9salite-squashfs-sysupgrade.bin
 # 视频制作文档（内部交接用，含分镜脚本，不入库 —— 需要时从本地拿）
 VIDEO_BRIEF.md
+VIDEO_BRIEF*.md
 immortalwrt-zte-zx279133-*.itb
 immortalwrt-zte-zx279133-*.bin
 hx5过渡固件.itb.bin.*
