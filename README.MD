@@ -1,7 +1,8 @@
 # 邪恶的光猫刷机工具箱（xe-pon-flash-toolkit）
 
 贝尔 XG-040G-MD / XG-140G-MD、烽火 HG5585F 电信版的一键刷机教程，
-外加星网锐捷 SG350H 移动版的一键开启 Telnet 与备份全部分区。
+外加星网锐捷 SG350H 移动版、CMDC HX5-9saLite 移动版的
+「一键开启 Telnet + 备份全部分区 + 刷过渡系统」。
 刷坏了也不至于扔：接一条 USB-TTL 线，用界面最后一个 tab 把 U-Boot 通过
 XMODEM 送进内存就能救回来（见「TTL / XMODEM 救砖」）。
 
