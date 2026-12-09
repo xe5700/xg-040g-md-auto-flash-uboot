@@ -891,6 +891,86 @@ class Hx5Machine(Machine):
         return True, (f"{size} 字节 / {size / 1048576:.2f} MiB，"
                       f"中兴 480 字节头 + FIT，两个 CRC 都对得上{tail}{conf_txt}")
 
+    def hx5_vid_report(self, tn):
+        """只读体检：设备 VID + 固件里的 conf@ 节点（不写任何分区）。
+
+        刷机流程里已经有一道硬闸（hx5_flash_transition），这里把同一份判断
+        单独暴露出来，方便在真机上先看清楚再决定刷不刷：
+          · 设备到底报什么 VID（mtd7 +0x400000 的 16 字节原样打出来）；
+          · 现在启动槽是哪个（改槽/救回原厂时用得上）；
+          · 本机固件的两个 CRC 过不过、里面有哪些 conf@ 变体。
+        返回 True 表示「能对上、可以刷」，False 表示有问题（退出码非 0）。
+        """
+        f = self.f
+        print("\n" + "-" * 56)
+        print("[*] 只读体检：设备 VID + 过渡固件里的配置节点")
+        print("    这个模式不写、不擦、不重启，只读。")
+        print("-" * 56)
+
+        vid, note = self._hx5_read_zxic_vid(tn)
+        print(f"[*] 设备侧（{f.HX5_VID_MTD} 号分区 +0x{f.HX5_VID_OFFSET:x}）")
+        raw = f.run_cmd(
+            tn, f"hexdump -C -s {f.HX5_VID_OFFSET} -n 16 /dev/mtd{f.HX5_VID_MTD}",
+            timeout=60)
+        for line in (raw or "").splitlines():
+            print(f"    {line.strip()}")
+        if vid is None:
+            print(f"[!] {note}")
+            print("    读不到 VID 时工具不会拦刷机，但也就没法核对 conf@；")
+            print("    如果启动日志报 Could not find configuration node，就是这里。")
+        else:
+            print(f"[✓] {note}")
+
+        try:
+            slot, _head, flag = self._hx5_read_boot_slot(tn)
+            print(f"[*] 当前启动槽: {slot}"
+                  f"（{'A 槽 mtd3' if slot == 0 else 'B 槽 mtd6 原厂'}）"
+                  f"，BootImageNum 原文 {flag}")
+        except Exception as e:  # noqa: BLE001
+            print(f"[!] 启动槽读不出来：{e!r}")
+
+        path = f.find_hx5_file(f.HX5_TRANSITION_FILE)
+        if not path:
+            print(f"\n[!] 本机找不到过渡固件 {f.HX5_TRANSITION_FILE}")
+            print("    （文件名/路径可在 config.ini 的 [hx5] transition_file 里改）")
+            print("[*] 本次只报了设备侧信息；把固件放到程序同目录再跑一次即可比对。")
+            return vid is not None
+
+        print(f"\n[*] 本机固件: {os.path.basename(path)}")
+        print(f"    大小 {os.path.getsize(path)} 字节，sha256 {f._sha256sum(path)}")
+        ok, why = self._hx5_check_payload(path)
+        if not ok:
+            print(f"[✗] 固件体检不通过：{why}")
+            print("[✗] 这个文件刷进去起不来，先修固件（见 README）。")
+            return False
+        print(f"[✓] 固件体检通过：{why}")
+
+        with open(path, "rb") as fp:
+            fp.seek(480)
+            confs = self._hx5_fit_conf_names(fp.read())
+        if not confs:
+            print("[✗] FIT 里一个 conf@ 节点都没找到，这不像能启动的 FIT。")
+            return False
+        print(f"    固件里的配置节点: {', '.join(confs)}")
+
+        if vid is None:
+            print("\n[!] 设备 VID 读不到，没法确认哪个节点是它的；"
+                  "按上面列表自己核对一下。")
+            return True
+        want = f"conf@{vid:08x}"
+        if want in confs:
+            print(f"\n[✓] 对得上：设备 VID 0x{vid:08x} → 固件里有 {want}。")
+            print("[✓] 可以刷（刷机流程里还会再核一次）。")
+            return True
+        print(f"\n[✗] 对不上：设备 VID 0x{vid:08x} 需要 {want}，"
+              f"固件里只有 {', '.join(confs)}。")
+        print("    → 这样刷进去 zxboot 会报 Could not find configuration node，")
+        print("      重启仍然回原厂。修法：")
+        print(f"      · 重编固件时把 DEVICE_DTS_CONFIG 改成 0x{vid:08x}；或")
+        print(f"      · 把 FIT 里的 conf@ 名字换成 {want}，再用")
+        print("        python3 hx5_pack_initramfs.py --fit … 套上 480 字节头。")
+        return False
+
     def hx5_flash_transition(self, tn, local_ip):
         """把过渡系统（initramfs）写进 A 槽 mtd3。
 

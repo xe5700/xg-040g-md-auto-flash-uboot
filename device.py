@@ -250,6 +250,12 @@ class TelnetAuth:
             if u and u not in out:
                 out.append(u)
 
+        # 机型把账号写死了（HX5 = CMCCAdmin，SG350H = admin）：只试它一个。
+        # config.ini 的 [telnet] username 是别的机型（贝尔 user/useradmin）
+        # 留下的，拿来试就是白烧认证机会 —— HX5 连错三次要锁一段时间。
+        if getattr(profile.model, "fixed_creds", False) and profile.telnet_user:
+            return [profile.telnet_user]
+
         if self.username_explicit:
             _add(self.username)
         if profile.telnet_user:
@@ -280,6 +286,13 @@ class TelnetAuth:
         def _add(p):
             if p and p not in out:
                 out.append(p)
+
+        if getattr(profile.model, "fixed_creds", False):
+            # 机型固定的密码优先：它由 config.apply_*_to_flash() 从该机型
+            # 自己的 [hx5]/[sg] 段派生并回写，比 config.ini [telnet] 里别的
+            # 机型留下的 password 可信得多。
+            return [p for p in (profile.telnet_password, self.password) if p][:1] \
+                or [""]
 
         if self.password_explicit:
             _add(self.password)
@@ -330,6 +343,12 @@ class TelnetAuth:
             if p and p not in out:
                 out.append(p)
 
+        if getattr(profile.model, "fixed_creds", False):
+            # 一套凭据：界面/配置给的（apply_*_to_flash 已从 super_password 派生）
+            # > 机型默认 > telnet 密码，只试第一个，不试别的机型的找回值。
+            return [p for p in (profile.su_password, self.su_password,
+                                self.password) if p][:1] or [""]
+
         if self.su_password_explicit:
             _add(self.su_password)
         _add(self.manual_su_password)
@@ -351,7 +370,13 @@ class TelnetAuth:
         —— 机型固定值挡在前面，于是用户把提权账号改成 ``useradmin`` /
         ``useradmin_ftp`` 也会被忽略，永远拿机型默认的 ``user_ftp`` 去 su。
         """
-        user = (self.su_user or "").strip() or (profile.su_user or "").strip()
+        if getattr(profile.model, "fixed_creds", False):
+            # 机型写死了 su 账号（HX5/SG350H 都是 root）：机型值优先，
+            # config.ini 里贝尔遗留的 su_user=useradmin_ftp 不许顶掉它
+            # （2026-12-10 真机报障：`su useradmin_ftp` → unknown user）。
+            user = (profile.su_user or "").strip() or (self.su_user or "").strip()
+        else:
+            user = (self.su_user or "").strip() or (profile.su_user or "").strip()
         if not user:
             # 兜底：贝尔的约定是「铭牌账号_ftp」
             base = (profile.telnet_user or self.username or "user").strip()

@@ -376,13 +376,21 @@ def apply_sg_to_flash(cfg, flash):
     m = models_mod.get("sg350h")
     # telnet_username 同上：SG350H 的账号固定是 admin，别让 [telnet] 里的
     # 贝尔账号（user / useradmin）排到前面去白试一次。
-    device_mod.configure_device("sg350h", overrides={
+    prof = device_mod.configure_device("sg350h", overrides={
         "telnet_username": m.telnet_user,
         "router_ip": cfg.get("sg", "router_ip", fallback="").strip(),
         "super_username": cfg.get("sg", "super_username", fallback="").strip(),
         "super_password": cfg.get("sg", "super_password", fallback="").strip(),
         "telnet_password": cfg.get("sg", "telnet_password", fallback="").strip(),
     })
+    # 同理：fixed_creds 机型的密码优先取机型档案里的这两项。
+    try:
+        prof.telnet_password = (cfg.get("sg", "telnet_password", fallback="").strip()
+                                or m.telnet_password)
+        prof.su_password = (cfg.get("sg", "super_password", fallback="").strip()
+                            or m.su_password)
+    except Exception:
+        pass
     # 这个机型没有 FTP（也用不着：su root 只要密码），刷机也还没做；
     # 把两个自动开关摆正，免得 run_flow 读到上一个 tab 留下的值去做多余的事。
     flash.AUTO_ENABLE_TELNET = True
@@ -430,7 +438,7 @@ def apply_hx5_to_flash(cfg, flash):
     # telnet 账号必须显式给：config.ini 的 [telnet] username 是贝尔留下的
     # （user / useradmin），不覆盖会被当成「用户明确指定」排到候选第一位，
     # 真机实测白烧一次认证机会（HX5 连错三次锁一段时间）。
-    device_mod.configure_device("hx5", overrides={
+    prof = device_mod.configure_device("hx5", overrides={
         "telnet_username": super_user,
         "telnet_password": super_pass,
         "su_user": "root",
@@ -444,6 +452,14 @@ def apply_hx5_to_flash(cfg, flash):
     try:
         device_mod.TELNET.manual_password = ""
         device_mod.TELNET.manual_su_password = ""
+    except Exception:
+        pass
+    # 把「这台机器唯一的凭据」写进机型档案：device.TelnetAuth 对
+    # fixed_creds 机型优先读 profile.telnet_password / profile.su_password，
+    # 这样即使 config.ini 的 [telnet] 段被别的机型写脏了也不会用错密码。
+    try:
+        prof.telnet_password = super_pass
+        prof.su_password = super_pass
     except Exception:
         pass
     # 这台机器既没有 FTP 也不需要（su root 只要密码）。

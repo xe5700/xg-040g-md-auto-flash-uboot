@@ -399,7 +399,8 @@ python3 flash.py --model sg350h   --mode flash    # 星网锐捷 SG350H：刷过
   `导出诊断包`。
 - **星网锐捷 SG350H tab**：`① 一键开启 Telnet`、`② 备份全部分区` 两个动作
   按钮，外加一个「只读模式」勾选框（勾上只登录看设备当前配置、不提交修改）；
-  下面是刷过渡系统区：`③ 刷过渡系统到 mtd3`（默认锁定，要勾「我了解风险」）。
+  下面是刷过渡系统区：`③ 刷过渡系统到 mtd3`（默认锁定，要勾「我了解风险」）
+  和 `④ 检查 VID（只读）`（只读，不需要解锁）。
 - **TTL / XMODEM 救砖 tab**：`刷入 U-Boot（bl31 + u-boot.fip）`、
   `只看日志（检查线接对没有）`，另外两个灰着的按钮（`刷入 preloader` /
   `刷入 firstblock`）还没实现，见「TTL / XMODEM 救砖」一节。
@@ -916,10 +917,21 @@ Telnet 又变回关闭，下次操作前要重新点一次。同理，别指望�
 python3 flash.py --model hx5 --mode telnet    # 只开 Telnet
 python3 flash.py --model hx5 --mode backup    # 开 Telnet + 备份 15 个分区
 python3 flash.py --model hx5 --mode flash     # 开 Telnet + 备份 + 刷过渡系统到 mtd3
+python3 flash.py --model hx5 --mode vid       # 只读体检：报设备 VID + 核对固件里的 conf@
 python3 flash.py --model hx5 --mode backup --sg-dry-run   # 开 Telnet 那步只打印不发送
 ```
 
+`--mode vid` 是给「想先看清楚再决定」用的：只登录、只读，**不写、不擦、不重启**，
+连 Telnet 都不会替你开（假定你已经开着）。它会打印设备 mtd7 `+0x400000` 那 16
+字节原始内容、解析出的 VID、当前启动槽，以及本机固件的大小/SHA256/两个 CRC
+结论/里面所有 `conf@` 变体，最后直接告诉你「对得上，可以刷」还是「对不上，
+需要 `conf@xxxxxxxx`」。退出码 `0` = 对得上。
+
 ### 刷过渡系统到 mtd3（第三个按钮）
+
+> 只想先确认「这台设备 + 这个固件」配不配，不想动任何分区？点界面上的
+> **`④ 检查 VID（只读）`**（命令行 `--mode vid`）。它和刷机流程里那道 VID 硬闸
+> 用的是同一份判断，只是不擦不写；刷机前它还会再核一次，两道都过才动 mtd3。
 
 和 SG350H 那套是同一个思路：**把 initramfs 写进 A 槽 kernel0（mtd3），重启进
 内存系统，再在里面 sysupgrade 刷正式固件**。原装 U-Boot 不动、B 槽原厂内核

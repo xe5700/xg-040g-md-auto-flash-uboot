@@ -1151,6 +1151,13 @@ class App:
             row, text="③ 刷过渡系统到 mtd3", width=24,
             command=self.on_hx5_flash, state="disabled")
         self.btn_hx5_flash.pack(side="left", padx=(8, 0))
+        # ④ 只读体检：读设备 VID + 核对固件里的 conf@ 节点。
+        # 不写任何分区，所以不加「启用刷机」那道闸 —— 它本来就是给
+        # 「刷之前看清楚」和「调这个功能」用的。
+        self.btn_hx5_vid = ttk.Button(
+            row, text="④ 检查 VID（只读）", width=20,
+            command=lambda: self.run_hx5_mode("vid"))
+        self.btn_hx5_vid.pack(side="left", padx=(8, 0))
         self.hx5_dry_run = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             row, text="只读模式（只探测，不发送开启请求）",
@@ -1274,6 +1281,7 @@ class App:
         args.update(serial)
         label = {"telnet": "一键开启 Telnet",
                  "backup": "备份全部分区",
+                 "vid": "检查 VID（只读体检）",
                  "slot": "改启动槽 → " + ("A 槽（mtd3）" if slot == 0
                                           else "B 槽（mtd6 原厂）")}[mode]
         dry = "（只读模式）" if args["hx5_dry_run"] else ""

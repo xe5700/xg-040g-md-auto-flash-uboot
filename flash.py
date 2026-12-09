@@ -3091,6 +3091,11 @@ def hx5_flash_flow(*a, **kw):
     return get_machine("hx5").hx5_flash_flow(*a, **kw)
 
 
+def hx5_vid_report(*a, **kw):
+    """只读体检：设备 VID + 固件里的 conf@ 节点（不写任何分区）。"""
+    return get_machine("hx5").hx5_vid_report(*a, **kw)
+
+
 def hx5_set_boot_slot(*a, **kw):
     return get_machine("hx5").hx5_set_boot_slot(*a, **kw)
 
@@ -3150,6 +3155,8 @@ def run_flow(args, confirm_flash=None):
         mode_desc = "开启 Telnet + 备份全部分区（15 个，约 512 MiB，不刷机）"
     if PROFILE.family == "hx5" and mode == "flash":
         mode_desc = "开启 Telnet + 备份 + 刷过渡系统到 mtd3（危险！）"
+    if PROFILE.family == "hx5" and mode == "vid":
+        mode_desc = "只读体检：读设备 VID + 核对固件里的 conf@ 节点（不写任何分区）"
     if PROFILE.family == "hx5" and mode == "slot":
         tgt = args.get("hx5_slot")
         if tgt == 0:
@@ -3176,9 +3183,10 @@ def run_flow(args, confirm_flash=None):
               f"「备份全部分区」与「刷过渡系统」，--mode {mode} 尚未适配。")
         return
 
-    if PROFILE.family == "hx5" and mode not in ("telnet", "backup", "flash", "slot"):
+    if PROFILE.family == "hx5" and mode not in ("telnet", "backup", "flash",
+                                                "slot", "vid"):
         print(f"[*] {PROFILE.name}：当前支持「一键开启 Telnet」、「备份全部分区」、"
-              f"「刷过渡系统」与「改启动槽」，--mode {mode} 尚未适配。")
+              f"「刷过渡系统」、「改启动槽」与「VID 体检」，--mode {mode} 尚未适配。")
         return
     if mode == "slot" and PROFILE.family != "hx5":
         print(f"[*] {PROFILE.name}：改启动槽目前只给 HX5-9saLite 做了"
@@ -3284,7 +3292,9 @@ def run_flow(args, confirm_flash=None):
             print("[!] TTL 直接就是 root shell，不需要开任何服务；"
                   "请改用 --mode backup 备份或 --mode flash 刷机。")
             sys.exit(1)
-        if mode in ("backup", "flash", "stock2ubi", "slot"):
+        if mode == "vid":
+            print("[*] TTL 模式：串口直接是 root shell，做 VID 体检不需要联网。")
+        elif mode in ("backup", "flash", "stock2ubi", "slot"):
             # 串口回传分区仍需要一个主机 HTTP 服务，所以要本机 IP。
             local_ip = local_ip or get_local_ip(NET.router_ip)
             print(f"[*] 本机 IP: {local_ip}（设备通过它回传分区）")
@@ -3295,6 +3305,10 @@ def run_flow(args, confirm_flash=None):
         print("[*] TTL 模式：跳过开启 Telnet 步骤。")
     elif mode == "ftp":
         print("[*] 模式 ftp：只开 FTP，跳过 Telnet 步骤。")
+    elif mode == "vid":
+        # 只读体检不该改设备状态：不主动开 telnet（HX5 的后门开关虽然只改
+        # 运行时进程，但那是「写」）。没开就直接报连不上，比偷偷改更诚实。
+        print("[*] 模式 vid：只读体检，不主动开启 Telnet（请确保已开启）。")
     elif args["enable_telnet"]:
         if PROFILE.telnet_enable == "fhtool":
             enable_telnet_via_fhtool(MAC.value)
@@ -3349,6 +3363,17 @@ def run_flow(args, confirm_flash=None):
         tn = serial_login_flow(args)
     else:
         tn = telnet_login()
+
+    # === 4a-pre. VID 体检（只读，不备份、不写入）===
+    # 单独给一个入口，方便真机上先看清「设备报什么 VID / 固件里有哪些
+    # conf@」，再决定刷不刷。刷机流程里那道闸仍然保留，这里是它的调试版。
+    if mode == "vid":
+        ok = hx5_vid_report(tn)
+        tn.close()
+        print("")
+        print("[✓] 体检完成：对得上，可以刷。" if ok
+              else "[✗] 体检发现问题，按上面的提示处理，别急着刷。")
+        sys.exit(0 if ok else 1)
 
     # === 4a. stock2ubi 模式：上传并后台运行 → 自动备份 → 打开网页 ===
     # stock2ubi 自带 HTTP 服务，/backup/N 就是各分区的原始数据。所以本工具
@@ -3671,6 +3696,36 @@ def run_flow(args, confirm_flash=None):
         print(f"   - 完整备份位于: {backup_dir_used}")
 
 
+def _apply_family_config(model_key):
+    """命令行也要走和 GUI 一样的「机型专属 tab 配置」桥。
+
+    以前这一步只有 gui.py 做（`_load_flash` → apply_sg_to_flash /
+    apply_hx5_to_flash），命令行直接 `--model hx5` 时 config.ini 完全没读：
+    于是 `[hx5]` 里填的网页超级账号不生效，反而可能吃到别的机型留下的值。
+    2026-12-10 真机报障就是这条路（`su useradmin_ftp` → unknown user）。
+
+    只在配置读得到的时候动手；读不到就按机型默认值继续，不制造新错误。
+    """
+    if not model_key:
+        return
+    try:
+        import config as cfg_mod
+        import models as models_mod
+        m = models_mod.get(model_key)
+        fam = getattr(m, "family", "") or ""
+        cfg = cfg_mod.load()
+        me = sys.modules[__name__]
+        if fam == "hx5":
+            cfg_mod.apply_hx5_to_flash(cfg, me)
+        elif fam == "sg350h":
+            cfg_mod.apply_sg_to_flash(cfg, me)
+        else:
+            cfg_mod.apply_model(cfg, me, model_key)
+            cfg_mod.apply_to_flash(cfg, me)
+    except Exception as e:  # noqa: BLE001
+        print(f"[!] 读取 config.ini 的机型配置失败（用机型默认值继续）：{e}")
+
+
 def main():
     current_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(current_dir)
@@ -3681,6 +3736,7 @@ def main():
     prof = device_mod.configure_device(args.get("model"))
     if prof.model is not None:
         print(f"[*] 机型: {prof.model.name}")
+    _apply_family_config(args.get("model"))
     run_flow(args)
 
 

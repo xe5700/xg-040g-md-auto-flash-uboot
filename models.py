@@ -53,6 +53,10 @@ class Model:
         self.super_password = kw.get("super_password", "")
         # telnet
         self.telnet_port = kw.get("telnet_port", 23)
+        # 机型把 telnet/su 账号写死了（SG350H 的 admin、HX5 的 CMCCAdmin），
+        # 不允许 config.ini 里别的机型留下的 [telnet] username/su_user 顶掉。
+        # 这些机型只有一套凭据（网页超级账号），试错等于白烧认证机会。
+        self.fixed_creds = kw.get("fixed_creds", False)
         self.telnet_user = kw.get("telnet_user", "")
         self.telnet_password = kw.get("telnet_password", "")
         self.telnet_password_from_mac = kw.get("telnet_password_from_mac", False)
@@ -202,6 +206,7 @@ MODELS = {
         # telnet 账号固定 admin，密码可自定义，默认 admin!@#123
         telnet_user="admin",
         telnet_password="admin!@#123",
+        fixed_creds=True,
         # telnet 登录后是受限用户 uid=108(csp)；`su root` + 超级密码
         # （与网页超级密码相同，实测 = aDm8H%MdA）可以拿到 uid=0。
         # 注意必须写 su_user="root"：device.py 的 su_target() 会拿它去
@@ -246,6 +251,7 @@ MODELS = {
         # 候选列表（贝尔的 user/useradmin、烽火的 MAC 推导都不适用）。
         telnet_user="CMCCAdmin",
         telnet_password="aDm8H%MdA",
+        fixed_creds=True,
         su_user="root",
         su_password="aDm8H%MdA",
         need_ftp_for_su=False,
