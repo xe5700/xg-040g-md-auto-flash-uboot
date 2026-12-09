@@ -272,6 +272,11 @@ allow_flash = false
 > 通过 GitHub API 从 [pbs05/an758x-stock2ubi](https://github.com/pbs05/an758x-stock2ubi/releases)
 > 取最新 Release 的二进制塞进 zip。它是别人维护的 aarch64 静态 ELF，
 > 跟着上游走才不会过期。
+>
+> **zip 里不含过渡固件**：`sg350h过渡固件.itb.bin` / `hx5过渡固件.itb.bin`
+> 各有 14~15 MB，且是第三方编译产物，不入库、也不进 Release 包。要刷这两个
+> 机型时请自己准备（来源见「星网锐捷 SG350H」与「CMDC HX5-9saLite」两节），
+> 放到 exe 同目录即可。**只开 Telnet / 备份完全用不到它们。**
 
 注意：
 - exe 是 64 位 Windows 程序（Win7 及以上）；
