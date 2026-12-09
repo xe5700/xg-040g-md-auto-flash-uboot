@@ -913,7 +913,12 @@ class Hx5Machine(Machine):
             tn, f"hexdump -C -s {f.HX5_VID_OFFSET} -n 16 /dev/mtd{f.HX5_VID_MTD}",
             timeout=60)
         for line in (raw or "").splitlines():
-            print(f"    {line.strip()}")
+            line = line.strip()
+            # run_cmd 的原始回显里混着命令本身和提示符（真机是 `~ $`），
+            # 只挑十六进制行打印，别把 shell 噪声当成数据。
+            if not line or "hexdump" in line or line.endswith("$"):
+                continue
+            print(f"    {line}")
         if vid is None:
             print(f"[!] {note}")
             print("    读不到 VID 时工具不会拦刷机，但也就没法核对 conf@；")
@@ -922,10 +927,14 @@ class Hx5Machine(Machine):
             print(f"[✓] {note}")
 
         try:
-            slot, _head, flag = self._hx5_read_boot_slot(tn)
+            slot, head, flag = self._hx5_read_boot_slot(tn)
             print(f"[*] 当前启动槽: {slot}"
-                  f"（{'A 槽 mtd3' if slot == 0 else 'B 槽 mtd6 原厂'}）"
-                  f"，BootImageNum 原文 {flag}")
+                  f"（{'A 槽 mtd3' if slot == 0 else 'B 槽 mtd6 原厂'}）")
+            if head:
+                print(f"    mtd7 头部: {head}")
+            if flag:
+                print(f"    /tagparam/flag_type: {flag}"
+                      "（启动计数，不是槽号）")
         except Exception as e:  # noqa: BLE001
             print(f"[!] 启动槽读不出来：{e!r}")
 

@@ -778,9 +778,9 @@ def parse_args(argv):
             print(f"[!] 未知参数: {a}（用 --help 查看用法）")
             sys.exit(1)
     if args["mode"] not in ("telnet", "ftp", "backup", "flash", "stock2ubi",
-                            "slot", "report", "ttl", "rescue", "xmodem"):
+                            "slot", "vid", "report", "ttl", "rescue", "xmodem"):
         print(f"[!] 非法模式: {args['mode']}"
-              "（可选 telnet / ftp / backup / flash / stock2ubi / slot / report / ttl）")
+              "（可选 telnet / ftp / backup / flash / stock2ubi / slot / vid / report / ttl）")
         sys.exit(1)
     return args
 
@@ -3147,6 +3147,7 @@ def run_flow(args, confirm_flash=None):
         "flash":  "开启 Telnet + FTP + 备份 + 刷写 U-Boot（危险！）",
         "stock2ubi": "开启 Telnet + 运行 an758x-stock2ubi + 自动备份校验（网页里刷）",
         "slot":   "改 mtd7 启动槽（0=A 槽 mtd3，1=B 槽 mtd6 原厂）",
+        "vid":    "只读体检：读设备 VID + 核对固件里的 conf@ 节点（不写任何分区）",
         "report": "导出诊断包（密文/哈希 + 解密 so + 本地密钥表，发给作者分析）",
     }[mode]
     if PROFILE.family == "sg350h" and mode == "flash":
