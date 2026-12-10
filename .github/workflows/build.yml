@@ -11,6 +11,10 @@ on:
     branches:
       - master
   workflow_dispatch:
+# 说明：源码现在都在 flash-tools/ 子目录里（仓库根只保留 .github/ 和 .gitignore）。
+# 下面的所有 run 步骤统一在 flash-tools/ 下执行（见 job 的 defaults）。
+# 二进制（过渡固件 / mtd7）走独立的 bin 分支和它自己的 bin-release.yml，
+# 本工作流只关心 master 与 v* 标签，不处理 bin 分支的更新。
 
 # 同一分支/tag 只跑一个，新推送取消旧的
 concurrency:
@@ -30,6 +34,13 @@ jobs:
   build:
     name: 编译 Windows exe
     runs-on: windows-latest
+    # 源码搬进 flash-tools/ 之后，所有 run 步骤都在该子目录里执行，
+    # 这样 spec / package_release.py / changelog.py 里的相对路径不用改。
+    defaults:
+      run:
+        working-directory: flash-tools
+    # 双保险：即使将来把触发条件放宽，也绝不在 bin 分支（纯二进制）上跑本工作流。
+    if: github.ref != 'refs/heads/bin'
 
     steps:
       - name: 检出代码
@@ -156,10 +167,10 @@ jobs:
           # Artifact 名用 ASCII，避免各平台解压工具对非 ASCII 名的兼容问题
           name: xe-pon-flash-toolkit-${{ steps.ver.outputs.version }}
           path: |
-            dist/*.exe
-            dist/*.zip
-            dist/release/SHA256SUMS.txt
-            dist/selftest.log
+            flash-tools/dist/*.exe
+            flash-tools/dist/*.zip
+            flash-tools/dist/release/SHA256SUMS.txt
+            flash-tools/dist/selftest.log
           if-no-files-found: error
 
       # 只有推 tag 才发 Release；分支 push 和手动触发都跳过
