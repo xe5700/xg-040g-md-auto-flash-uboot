@@ -185,12 +185,12 @@ ok "源文件语法正常"
 log "开始打包（PyInstaller）"
 rm -rf build
 wine "$PY_EXE_WIN" -m PyInstaller --clean --noconfirm build_exe.spec \
-    > _winbuild/build.log 2>&1 || {
-        grep -viE "mesa|dri2|drm device|fixme:" _winbuild/build.log | tail -30
-        die "打包失败，完整日志见 _winbuild/build.log"
+    > "$WINBUILD_DIR/build.log" 2>&1 || {
+        grep -viE "mesa|dri2|drm device|fixme:" "$WINBUILD_DIR/build.log" | tail -30
+        die "打包失败，完整日志见 $WINBUILD_DIR/build.log"
     }
-grep -iE "Building EXE from EXE-00.toc completed successfully" _winbuild/build.log >/dev/null \
-    || warn "日志里没看到成功标记，请检查 _winbuild/build.log"
+grep -iE "Building EXE from EXE-00.toc completed successfully" "$WINBUILD_DIR/build.log" >/dev/null \
+    || warn "日志里没看到成功标记，请检查 $WINBUILD_DIR/build.log"
 
 EXE_PATH="dist/$EXE_NAME"
 [ -f "$EXE_PATH" ] || die "打包失败：找不到 $EXE_PATH"
