@@ -14,6 +14,17 @@ XMODEM 送进内存就能救回来（见「TTL / XMODEM 救砖」）。
 > 在项目主页就能直接下载，不用花冤枉钱。遇到问题也请以项目主页的说明为准，
 > 二手卖家给的版本没人维护、也更新不了。
 
+## 仓库结构
+
+源码、文档、截图、打包脚本全部在 `flash-tools/` 里，仓库根只放三样东西：
+`.github/`（Actions 必须在根目录）、`.gitignore`、以及一个指向本文件的索引 README。
+
+| 位置 | 内容 |
+|---|---|
+| `flash-tools/` | 全部源码（`flash.py` / `gui.py` / `machine_*.py` …）、文档、截图、`build_exe.spec`、`release.sh` |
+| `bin` 分支 | 只放体积大的二进制：两个机型的过渡固件 + `sg350h-mtd7.bin`，自动发布到 [`bin-latest` Release](https://github.com/xe5700/xg-040g-md-auto-flash-uboot/releases/tag/bin-latest)（见该分支的 `README.md`） |
+| 仓库根 `_winbuild/` | 本地用 wine 打包 exe 的工具链（1.2 GB，不入库；**别挪进 flash-tools**，会让 GUI 扫描变慢） |
+
 ## 图形界面（推荐新手用）
 
 不想敲命令的话，直接运行 `gui.py`（Windows 上跑打包好的 `xe-pon-flash-toolkit.exe`）：
@@ -1844,6 +1855,11 @@ spec_from_file_location` 样板，也不会再出现「同一模块被加载成�
 但**不要删**——重装很慢）。产物为 `dist/xe-pon-flash-toolkit.exe`，
 并顺带用 `package_release.py` 打成 `dist/xe-pon-flash-toolkit-v<版本>.zip`
 （exe + tcboot.bin + an758x-stock2ubi，就是 Release 上提供的那个包）。
+
+> `_winbuild/` 固定放在**仓库根**（`../_winbuild`），不要挪进 `flash-tools/`：
+> 它有 1.2 GB、几万个文件，而 GUI 启动时会扫当前目录找 `uboot-bin/` 等资源，
+> 遇到这种大目录会卡住（实测 GUI 自检因此超时）。脚本会自动在
+> `flash-tools/_winbuild` 和仓库根两处找。
 
 `package_release.py` 还会额外生成 `dist/release/`：里面是带版本号、
 纯 ASCII 名的副本（`xe-pon-flash-toolkit-v<版本>.zip` / `.exe`）和与之

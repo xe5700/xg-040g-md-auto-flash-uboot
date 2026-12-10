@@ -35,7 +35,16 @@ PY_URLS=(
     "https://www.python.org/ftp/python/${PYVER}/${PY_INSTALLER}"
 )
 
-WINBUILD_DIR="$SCRIPT_DIR/_winbuild"
+# 工具链目录（wine 前缀 + Windows Python，1.2 GB、几万个文件）放在**仓库根**的
+# _winbuild/，不能放进 flash-tools/：GUI 启动时会扫当前目录（找 uboot-bin 等），
+# 遇到这种大目录会卡住几秒到几十秒（实测 flash-tools/_winbuild 会让 GUI 自检超时）。
+# 这里两种布局都兼容：先看脚本同目录，没有就用仓库根。
+_REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || dirname "$SCRIPT_DIR")"
+if [ -d "$SCRIPT_DIR/_winbuild" ]; then
+    WINBUILD_DIR="$SCRIPT_DIR/_winbuild"
+else
+    WINBUILD_DIR="$_REPO_ROOT/_winbuild"
+fi
 export WINEPREFIX="$WINBUILD_DIR/wineprefix"
 export WINEDEBUG="${WINEDEBUG:--all}"   # 屏蔽 wine 的调试噪音
 
