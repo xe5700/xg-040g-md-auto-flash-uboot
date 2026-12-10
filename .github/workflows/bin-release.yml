@@ -1,0 +1,113 @@
+name: Publish binaries (bin branch)
+
+# 这个工作流只属于 bin 分支（纯二进制分支），和主分支的 build.yml 互不相干。
+# 推一次 bin 分支 → 重建「bin-latest」这个固定 tag 的 Release，覆盖附件。
+on:
+  push:
+    branches:
+      - bin
+  workflow_dispatch:
+
+permissions:
+  contents: write          # 发 Release 需要写权限
+
+# 同一时间只跑一个；新推送直接取消旧的
+concurrency:
+  group: bin-release
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+  RELEASE_TAG: bin-latest
+
+jobs:
+  publish:
+    name: 发布二进制到 bin-latest
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 检出 bin 分支
+        uses: actions/checkout@v4
+
+      - name: 生成 ASCII 名副本 + SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          # 分支里的中文名（程序运行时认的名字）→ Release 附件用的 ASCII 名。
+          # GitHub 上传附件时会直接删掉文件名里的非 ASCII 字符，与其让它隐式改名，
+          # 不如我们自己定名，并在 Release 说明和 README 里写清对应关系。
+          declare -A MAP=(
+            ["bin/sg350h-mtd7.bin"]="sg350h-mtd7.bin"
+            ["bin/sg350h过渡固件.itb.bin"]="sg350h-transition-initramfs.itb.bin"
+            ["bin/hx5过渡固件.itb.bin"]="hx5-transition-initramfs.itb.bin"
+          )
+
+          n=0
+          for src in "${!MAP[@]}"; do
+            if [ -f "$src" ]; then
+              cp -- "$src" "dist/${MAP[$src]}"
+              printf '  + %-42s %s 字节\n' "$src" "$(wc -c < "$src" | tr -d ' ')"
+              n=$((n + 1))
+            else
+              printf '  - %-42s 分支里没有，跳过\n' "$src"
+            fi
+          done
+          if [ "$n" -eq 0 ]; then
+            echo "::error::bin/ 里一个二进制都没有，没什么可发的"
+            exit 1
+          fi
+
+          ( cd dist && sha256sum * > SHA256SUMS.txt && echo '----- SHA256SUMS.txt -----' && cat SHA256SUMS.txt )
+
+          # 再打一个 zip，方便一次下载全部
+          ( cd dist && zip -9 -q "bin-assets.zip" $(ls | grep -v -e '^bin-assets.zip$' -e '^SHA256SUMS.txt$') && ls -l )
+
+      - name: 写入 Release 说明
+        shell: bash
+        run: |
+          cat > _notes.md <<'EOF'
+          ## 过渡固件 / mtd7 分区（最新）
+
+          这个 Release 由 `bin` 分支自动生成，**每次推送 `bin` 分支都会覆盖更新**。
+          主程序的源码和版本发布见 [Releases](https://github.com/xe5700/xg-040g-md-auto-flash-uboot/releases) 里的 `v*` 标签。
+
+          | 附件 | 下载后重命名为 | 用途 |
+          |---|---|---|
+          | `sg350h-mtd7.bin` | 保持原名 | 星网锐捷 SG350H 的**归零版**启动槽头（写 mtd7 用） |
+          | `sg350h-transition-initramfs.itb.bin` | `sg350h过渡固件.itb.bin` | SG350H 的 ImmortalWrt 过渡系统 |
+          | `hx5-transition-initramfs.itb.bin` | `hx5过渡固件.itb.bin` | CMDC HX5-9saLite 的 ImmortalWrt 过渡系统（已带 480 字节头） |
+          | `bin-assets.zip` | —— | 上面全部打包，一次下完 |
+          | `SHA256SUMS.txt` | —— | 校验清单（`sha256sum -c SHA256SUMS.txt`） |
+
+          **用法**：把重命名后的文件放到 `xe-pon-flash-toolkit.exe` 同目录，再在程序里点
+          对应机型的「刷过渡系统」按钮。程序会先做结构与 CRC 校验，再传到设备上。
+
+          > 过渡系统起来之后，正式固件的 `sysupgrade` 由你自己做，工具不代做。
+          > 刷机有风险，请先完整备份。
+          EOF
+          cat _notes.md
+
+      - name: 发布 / 更新 bin-latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$RELEASE_TAG"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "过渡固件 / mtd7 分区（bin 分支最新）" --notes-file _notes.md
+            gh release upload "$TAG" dist/*.bin dist/bin-assets.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" \
+              --title "过渡固件 / mtd7 分区（bin 分支最新）" \
+              --notes-file _notes.md \
+              --target "$GITHUB_SHA" \
+              dist/*.bin dist/bin-assets.zip dist/SHA256SUMS.txt
+          fi
+
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG"
