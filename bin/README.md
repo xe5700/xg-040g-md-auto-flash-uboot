@@ -9,8 +9,18 @@
 | 分支里的文件 | Release 附件名 | 用途 | 下载后请重命名为 |
 |---|---|---|---|
 | `bin/sg350h-mtd7.bin` | `sg350h-mtd7.bin` | 星网锐捷 SG350H 的**归零版**启动槽头（`BootImageNum=0`），刷过渡系统时一并写 mtd7 用 | 保持原名 |
-| `bin/sg350h过渡固件.itb.bin` | `sg350h-transition-initramfs.itb.bin` | SG350H 的 ImmortalWrt 过渡系统（initramfs，约 26 MiB） | `sg350h过渡固件.itb.bin` |
+| `bin/sg350h过渡固件.itb.bin` | `sg350h-transition-initramfs.itb.bin` | SG350H 的 ImmortalWrt 过渡系统（initramfs，约 19.7 MiB，已带 480 字节中兴头） | `sg350h过渡固件.itb.bin` |
 | `bin/hx5过渡固件.itb.bin` | `hx5-transition-initramfs.itb.bin` | CMDC HX5-9saLite 的 ImmortalWrt 过渡系统（initramfs，约 14.3 MiB，已带 480 字节中兴头） | `hx5过渡固件.itb.bin` |
+
+> **SG350H 过渡固件是怎么来的**：上游 ZWRT 给的是**裸 FIT**
+> （`immortalwrt-zte-zx279133-star_sg350h-initramfs.itb`，20,663,976 字节，开头就是
+> `d0 0d fe ed`）。SG350H 的 A 槽 mtd3 和 HX5 一样，需要「480 字节中兴头 + FIT」，
+> 裸 FIT 直接写进去不会启动。这里这份是用 **SG350H 原厂备份的 mtd3 头**当模板、
+> 由 `hx5_pack_initramfs.py` 重新算长度/CRC 打出来的（20,664,456 字节）。
+> 打包后 7 项结构校验（魔数 / 头长 / 总长 / 载荷长 / 载荷 CRC / 头 CRC / FIT 位置）全过，
+> 但**还没在真机上验证启动**；写的是 A 槽，起不来会自动回退 B 槽原厂系统，风险可控。
+> 注意 SG350H 原厂头里 `0x54` 那个字段是 `55,191,088`（原厂整包长度，和 `0x68` 不一致），
+> 我们按 HX5 已验证的规矩写成 `480 + 载荷长`；HX5 真机实验证明 bootloader 不校验这个字段。
 
 ## 怎么用
 

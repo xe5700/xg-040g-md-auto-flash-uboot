@@ -17,7 +17,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+BR_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
+cd "$BR_ROOT"          # 本脚本放在 bin/ 里，但拷贝目标是分支根下的 bin/
 
 SRC_DIR="."
 NO_PUSH=0
