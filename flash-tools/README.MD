@@ -840,6 +840,9 @@ python3 flash.py --model sg350h --mode backup   # 备份全部 15 个分区
    （最多轮询 120 秒）
 3. 过渡固件先在本机验：头 16 字节必须是
    `99 99 99 99 44 44 44 44 55 55 55 55 aa aa aa aa`，大小不超过 32 MiB
+   （官方提供：`bin-latest` Release 里的 `sg350h过渡固件.itb.bin`，20,664,456 字节，
+   由上游裸 FIT `immortalwrt-zte-zx279133-star_sg350h-initramfs.itb` 套原厂头打成，
+   结构校验全过；**还没在真机验证启动**，写的是 A 槽，起不来会回退 B 槽）
 4. 传到设备 `/tmp`（中文文件名先复制成 ASCII 名，省掉 URL 百分号编码），
    核对设备上的字节数与本机一致，再比对一次 SHA256
 5. `flash_eraseall /dev/mtd3` → `nandwrite -p /dev/mtd3` →
@@ -960,6 +963,8 @@ python3 flash.py --model hx5 --mode backup --sg-dry-run   # 开 Telnet 那步只
 不动，所以「刷失败了也只是重启回原厂系统」，不是砖。
 
 **需要你自己准备的文件**：一个 `hx5过渡固件.itb.bin`，放在程序同目录。
+（不想自己编译也行：[`bin-latest` Release](https://github.com/xe5700/xg-040g-md-auto-flash-uboot/releases/tag/bin-latest)
+里有编译好并打好 480 字节头的版本，下载后按对照表改回中文名，`SHA256SUMS.txt` 可校验。）
 它来自 ZWRT 的 CI 产物 `immortalwrt-zte-zx279133-cmdc_hx5-9salite-initramfs.itb`
 （改个名就行）。文件名/路径可以在 `config.ini` 的 `[hx5]` 段里改
 （`transition_file =`），写绝对路径也可以。
